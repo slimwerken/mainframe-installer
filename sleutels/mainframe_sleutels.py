@@ -24,6 +24,18 @@ wizard of in het bestand `~/.config/mainframe/sleutel`.
     python3 mainframe_sleutels.py wizard [map]       # de wizard in je browser
     python3 mainframe_sleutels.py bijwerken [map]    # versleutelde versie bijwerken (stil, voor de hook)
     python3 mainframe_sleutels.py terug [map]        # alles terug zoals het was
+    python3 mainframe_sleutels.py aan [map]          # automatisch vergrendelen aan (JSON)
+    python3 mainframe_sleutels.py uit [map]          # automatisch vergrendelen uit: alles weer leesbaar in de map (JSON)
+    python3 mainframe_sleutels.py heeft NAAM [map]   # staat NAAM in je .env? (ja of nee, nooit de waarde)
+    python3 mainframe_sleutels.py invullen NAAM [map] [--dienst "Plug & Pay"]
+                                                     # opent het invulvenster in Mainframe OS en wacht tot hij er staat
+    python3 mainframe_sleutels.py maak [map]         # eerste computer: maak de hoofdsleutel (JSON, zonder waarde)
+    python3 mainframe_sleutels.py toon [map] --ja    # de hoofdsleutel, voor het herstelblad in Mainframe OS (JSON)
+    python3 mainframe_sleutels.py bewaard [map]      # "ik heb hem bewaard", daarna vergrendelen (JSON)
+    python3 mainframe_sleutels.py plak [map]         # nieuwe computer: hoofdsleutel via stdin, daarna vergrendelen (JSON)
+
+Een koppeling die een sleutel op deze computer zet, kan pas als er een hoofdsleutel is (Bart, 25 nov 2026):
+`invullen` stopt zonder hoofdsleutel met exitcode 5 en GEEN_HOOFDSLEUTEL=ja.
 
 Zelfde opzet als overig/scripts/sleutels.py in Barts eigen Mainframe; dit is de
 versie voor leden (alleen de standaardbibliotheek, Python 3.9+).
@@ -54,6 +66,28 @@ LEESBAAR = CONFIG / "leesbaar"
 BIN = CONFIG / "bin"
 STAAT = CONFIG / "sleutels-staat.json"
 ACHTERVOEGSEL = ".versleuteld"
+
+# De schakelaar "ENV-sleutels automatisch vergrendelen" (Bart, 21 nov 2026). Staat in de Mainframe-map,
+# zodat de app, de hook en dit script hetzelfde lezen. Geen bestand = aan.
+INSTELLING = Path(".mainframe") / "sleutels.json"
+NAAM_PATROON = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+
+
+def vergrendelen_aan(map_: Path) -> bool:
+    try:
+        d = json.loads((map_ / INSTELLING).read_text(encoding="utf-8"))
+        return d.get("vergrendelen") is not False
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
+def zet_vergrendelen(map_: Path, aan: bool) -> None:
+    pad = map_ / INSTELLING
+    pad.parent.mkdir(parents=True, exist_ok=True)
+    tmp = pad.with_name(pad.name + ".tmp")
+    tmp.write_text(json.dumps({"vergrendelen": aan, "gewijzigd": time.strftime("%Y-%m-%dT%H:%M:%S")}) + "\n",
+                   encoding="utf-8")
+    os.replace(tmp, pad)
 
 # dotenvx, vaste versie met de controlegetallen van GitHub (release v2.33.0, 5 okt 2026).
 DOTENVX_VERSIE = "2.33.0"
@@ -271,7 +305,11 @@ def zet_hoofdsleutel(sleutel: str, map_: Path) -> str:
         raise SleutelFout("op deze computer staat al een andere hoofdsleutel; er is niets veranderd")
     # Staan er al versleutelde bestanden (ook zonder leesbare versie, uit GitHub), dan moet de sleutel ze openen.
     for v in versleutelde(map_):
-        _ontsleutel(v, sleutel)   # gooit SleutelFout bij een verkeerde sleutel
+        try:
+            _ontsleutel(v, sleutel)
+        except SleutelFout:
+            raise SleutelFout("deze hoofdsleutel opent je versleutelde sleutels niet; er is niets veranderd. "
+                              "Kijk of je hem helemaal hebt overgenomen (64 tekens).") from None
         break
     CONFIG.mkdir(parents=True, exist_ok=True)
     _alleen_ik(CONFIG)
@@ -570,6 +608,8 @@ def bijwerken(map_: Path) -> dict[str, str]:
     Verving een programma de verwijzing door een gewoon bestand, dan gaat dat
     bestand na de controle weer uit de map. Zonder hoofdsleutel doet dit niets.
     """
+    if not vergrendelen_aan(map_):
+        return {}
     prive = hoofdsleutel()
     if not prive:
         return {}
@@ -612,6 +652,107 @@ def terug(map_: Path) -> dict[str, str]:
     return uit
 
 
+def zet_aan(map_: Path) -> dict:
+    """Automatisch vergrendelen aan. Zonder hoofdsleutel eerst de wizard (die maakt hem en vergrendelt)."""
+    zet_vergrendelen(map_, True)
+    if not hoofdsleutel():
+        return {"vergrendelen": True, "wizard": True, "bestanden": {}}
+    return {"vergrendelen": True, "wizard": False, "bestanden": beveilig(map_)}
+
+
+def zet_uit(map_: Path) -> dict:
+    """Automatisch vergrendelen uit: elke sleutel weer als gewoon, leesbaar bestand in de map.
+
+    Staat er alleen een versleutelde versie (een kopie van een andere computer), dan eerst die
+    terugzetten. De versleutelde versie en de hoofdsleutel blijven staan; er wordt niets weggegooid.
+    """
+    uit = herstel(map_) if hoofdsleutel() else {}
+    uit.update(terug(map_))
+    zet_vergrendelen(map_, False)
+    return {"vergrendelen": False, "bestanden": uit}
+
+
+def _env_bestand(map_: Path) -> Path:
+    p = map_ / ".env"
+    return _linkdoel(p) if p.is_symlink() else p
+
+
+def _vingerafdruk(map_: Path, naam: str) -> str | None:
+    """Een hash van de waarde, om te zien of hij veranderde. Nooit de waarde zelf."""
+    try:
+        waarde = parse(_env_bestand(map_).read_text(encoding="utf-8")).get(naam)
+    except (OSError, UnicodeDecodeError):
+        return None
+    return hashlib.sha256(waarde.encode("utf-8")).hexdigest() if waarde else None
+
+
+def heeft(map_: Path, naam: str) -> bool:
+    return _vingerafdruk(map_, naam) is not None
+
+
+def _app_adres(map_: Path) -> tuple[str | None, str]:
+    """Het adres van Mainframe OS: start hem zo nodig (zelfde als /app, zonder browser)."""
+    script = Path(__file__).with_name("mainframe_app.py")
+    if not script.exists():
+        return None, ""
+    try:
+        r = subprocess.run([sys.executable, str(script), "start", "--geen-browser", "--map", str(map_)],
+                           capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, ""
+    regels = (r.stdout or "").splitlines()
+    url = next((x.split("=", 1)[1].strip() for x in reversed(regels) if x.startswith("MAINFRAME_URL=")), None)
+    plek = next((x.split("=", 1)[1].strip() for x in regels if x.startswith("MAINFRAME_PLEK=")), "hier")
+    return url, plek
+
+
+def invullen(map_: Path, naam: str, dienst: str = "", wacht_s: int = 900) -> int:
+    """Opent het invulvenster in Mainframe OS en wacht tot de sleutel er staat. Print nooit de waarde."""
+    if not NAAM_PATROON.match(naam):
+        print("Die naam kan niet. Gebruik hoofdletters, cijfers en _, bijvoorbeeld PLUGANDPAY_TOKEN.")
+        return 2
+    # Eerst de hoofdsleutel (Bart, 25 nov 2026: "ik wil pas dat zo'n verbinding gemaakt kan worden als de
+    # hoofdsleutel aanwezig is en niet anders").
+    if not hoofdsleutel():
+        print("GEEN_HOOFDSLEUTEL=ja")
+        print("Maak eerst je hoofdsleutel: Mainframe OS, Instellingen, Sleutels, Hoofdsleutel maken. "
+              "Op een nieuwe computer: Instellingen, Sleutels, Installeer op een nieuwe computer. Daarna kan dit.")
+        return 5
+    url, plek = _app_adres(map_)
+    if not url:
+        print("MAINFRAME_OS=niet_gestart")
+        print("Mainframe OS start niet. Typ /app en probeer het daarna opnieuw.")
+        return 1
+    from urllib.parse import quote
+    adres = f"{url.rstrip('/')}/verbindingen?sleutel={quote(naam)}" + (f"&dienst={quote(dienst)}" if dienst else "")
+    print(f"INVULLEN_URL={adres}")
+    if plek == "elders":
+        print("MAINFRAME_PLEK=elders")
+        print("Je Mainframe draait op een andere computer. Open de link daar en vul de sleutel in.")
+        return 3
+    voor = _vingerafdruk(map_, naam)
+    try:
+        import webbrowser
+        webbrowser.open(adres)
+    except Exception:  # noqa: BLE001 - geen browser: de link staat hierboven
+        pass
+    print("Het invulvenster staat open in Mainframe OS. Ik wacht tot je op Opslaan klikt.", flush=True)
+    eind = time.time() + wacht_s
+    while time.time() < eind:
+        time.sleep(2)
+        na = _vingerafdruk(map_, naam)
+        if na and na != voor:
+            time.sleep(3)  # het vergrendelen loopt in de app direct na het opslaan
+            v = versleuteld_pad(map_ / ".env")
+            gelukt = vergrendelen_aan(map_) and v.exists() and v.stat().st_mtime >= time.time() - 60
+            print(f"OPGESLAGEN={naam}")
+            print("VERGRENDELD=" + ("ja" if gelukt else "nee" if vergrendelen_aan(map_) else "uit"))
+            return 0
+    print("NIET_OPGESLAGEN")
+    print("Er is geen sleutel opgeslagen. Typ /sleutel opnieuw als je verder wilt.")
+    return 4
+
+
 def status(map_: Path) -> dict:
     """Hoe het ervoor staat, zonder waarden."""
     lijst = kandidaten(map_)
@@ -630,7 +771,8 @@ def status(map_: Path) -> dict:
     windows = is_windows()
     klaar = bool(prive) and is_bewaard() and lijst != [] and len(versleuteld) == len(lijst) \
         and (windows or len(buiten) == len(lijst)) and klopt is not False
-    return {"hoofdsleutel": bool(prive), "bewaard": is_bewaard(), "bestanden": len(lijst),
+    return {"vergrendelen": vergrendelen_aan(map_), "hoofdsleutel": bool(prive), "bewaard": is_bewaard(),
+            "bestanden": len(lijst),
             "heeft_versleuteld": bool(versleutelde(map_)),
             "versleuteld": len(versleuteld), "buiten_de_map": len(buiten), "klopt": klopt,
             "windows": windows, "klaar": klaar or (bool(prive) and is_bewaard() and not lijst)}
@@ -807,8 +949,48 @@ def wizard(map_: Path, open_browser: bool = True, poort: int = 0) -> int:
 
 def main(argv: list[str]) -> int:
     actie = argv[1] if len(argv) > 1 else "status"
-    map_ = mainframe_map(argv[2] if len(argv) > 2 else None)
+    dienst = ""
+    if "--dienst" in argv:
+        i = argv.index("--dienst")
+        dienst = argv[i + 1] if i + 1 < len(argv) else ""
+        argv = argv[:i] + argv[i + 2:]
+    if actie in ("heeft", "invullen"):
+        naam = argv[2] if len(argv) > 2 else ""
+        map_ = mainframe_map(argv[3] if len(argv) > 3 else None)
+        if actie == "heeft":
+            print("ja" if NAAM_PATROON.match(naam) and heeft(map_, naam) else "nee")
+            return 0
+        return invullen(map_, naam, dienst)
+    rest = [a for a in argv[2:] if not a.startswith("--")]
+    map_ = mainframe_map(rest[0] if rest else None)
     try:
+        # Voor Mainframe OS (Instellingen, Sleutels), 25 nov 2026. Alles als JSON; een sleutel gaat nooit via de
+        # opdrachtregel (plak leest hem van stdin), zodat hij niet in een proceslijst of logboek komt.
+        if actie == "maak":
+            maak_hoofdsleutel()
+            print(json.dumps({"ok": True, "bewaard": is_bewaard()}))
+            return 0
+        if actie == "toon":
+            if "--ja" not in argv:
+                print(json.dumps({"fout": "alleen met --ja"}))
+                return 2
+            print(json.dumps({"sleutel": hoofdsleutel() or ""}))
+            return 0
+        if actie == "bewaard":
+            bevestig_bewaard()
+            print(json.dumps({"ok": True, "bestanden": beveilig(map_)}))
+            return 0
+        if actie == "plak":
+            sleutel = sys.stdin.readline()
+            zet_hoofdsleutel(sleutel, map_)
+            print(json.dumps({"ok": True, "bestanden": beveilig(map_)}))
+            return 0
+        if actie == "aan":
+            print(json.dumps(zet_aan(map_)))
+            return 0
+        if actie == "uit":
+            print(json.dumps(zet_uit(map_)))
+            return 0
         if actie == "status":
             print(json.dumps(status(map_), indent=1))
         elif actie == "bijwerken":
@@ -824,7 +1006,10 @@ def main(argv: list[str]) -> int:
             print(__doc__)
             return 2
     except SleutelFout as fout:
-        print(f"Niets veranderd: {fout}")
+        if actie in ("maak", "toon", "bewaard", "plak"):
+            print(json.dumps({"fout": str(fout)}))
+        else:
+            print(f"Niets veranderd: {fout}")
         return 1
     return 0
 
