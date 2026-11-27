@@ -755,6 +755,7 @@ def _ruim_leesbaar_op(doelen, map_: Path) -> None:
         d = Path(os.path.abspath(d))
         if not _onder_leesbaar(d) or d == wortel:
             continue
+        _ruim_vorige_op(d.relative_to(wortel))
         try:
             for z in (list(d.parent.iterdir()) if d.parent.is_dir() else []):
                 if z.name == d.name or z.name.startswith(d.name + ".vorige-"):
@@ -770,6 +771,31 @@ def _ruim_leesbaar_op(doelen, map_: Path) -> None:
             if q == wortel:
                 break
             q = q.parent
+
+
+def _ruim_vorige_op(rel: Path) -> None:
+    """Haalt de bewaarde vorige versies van dit ene bestand weg (~/.config/mainframe/vorige, zie
+    _schrijf_leesbaar): dat zijn leesbare kopieen met sleutels erin. Wie koos voor alleen versleuteld, houdt
+    ook daar niets leesbaars over. Raakt nooit iets buiten die map; lege mappen gaan mee weg."""
+    wortel = Path(os.path.abspath(VORIGE))
+    map_ = wortel / rel.parent
+    try:
+        for z in (list(map_.iterdir()) if map_.is_dir() else []):
+            if z.is_file() and z.name.startswith(rel.name + "."):
+                z.unlink()
+    except OSError:
+        return
+    q = map_
+    while q != wortel and wortel in q.parents:
+        try:
+            q.rmdir()              # alleen als hij leeg is
+        except OSError:
+            return
+        q = q.parent
+    try:
+        wortel.rmdir()
+    except OSError:
+        pass
 
 
 def _haal_leesbaar_weg(p: Path, ruw: bytes, map_: Path) -> bool:
