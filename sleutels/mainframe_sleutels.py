@@ -587,11 +587,28 @@ def is_env_naam(naam: str) -> bool:
     return (naam == ".env" or naam.startswith(".env.")) and not naam.endswith(NIET_MEE)
 
 
+def _is_werkmap_kopie(map_: Path) -> bool:
+    """Een git-worktree (een tweede werkmap van dezelfde repo, zoals .claude/worktrees/<agent> of een Orca-
+    werkmap in de map): `.git` is daar een bestand dat naar `.../worktrees/...` wijst. De sleutels daarin zijn
+    kopieen of verwijzingen; die horen bij de map waar de worktree van is, niet hier (1 dec 2026: bij Bart
+    liep bijwerken zo 2,5 minuut over honderden kopieen). Een eigen git-repo in de map telt wel mee."""
+    g = map_ / ".git"
+    try:
+        return g.is_file() and "/worktrees/" in g.read_text(encoding="utf-8", errors="replace").replace("\\", "/")
+    except OSError:
+        return False
+
+
+def _door(wortel: str, mappen: list[str]) -> list[str]:
+    return [m for m in mappen if m not in OVERSLAAN_MAPPEN and not _is_werkmap_kopie(Path(wortel) / m)]
+
+
 def kandidaten(map_: Path) -> list[Path]:
-    """Elke .env en .env.<iets> in de Mainframe-map, zonder voorbeelden, versleutelde versies en bouwmappen."""
+    """Elke .env en .env.<iets> in de Mainframe-map, zonder voorbeelden, versleutelde versies, bouwmappen en
+    worktrees."""
     uit = []
     for wortel, mappen, bestanden in os.walk(map_):
-        mappen[:] = [m for m in mappen if m not in OVERSLAAN_MAPPEN]
+        mappen[:] = _door(wortel, mappen)
         for naam in bestanden:
             if is_env_naam(naam):
                 p = Path(wortel) / naam
@@ -605,7 +622,7 @@ def versleutelde(map_: Path) -> list[Path]:
     """Elke versleutelde .env in de map, ook als de leesbare versie (nog) ontbreekt."""
     uit = []
     for wortel, mappen, bestanden in os.walk(map_):
-        mappen[:] = [m for m in mappen if m not in OVERSLAAN_MAPPEN]
+        mappen[:] = _door(wortel, mappen)
         uit += [Path(wortel) / n for n in bestanden
                 if n.endswith(ACHTERVOEGSEL) and is_env_naam(n[:-len(ACHTERVOEGSEL)])]
     return sorted(uit)
@@ -992,6 +1009,12 @@ def samenvoegen(p: Path, prive: str) -> str | None:
     basis = _gelijk_basis(v)
     if basis and basis.get("versleuteld") == _bestand_vinger(v):
         return None                    # sinds deze computer hem schreef of las niet veranderd
+    if VORM_REGEL not in v.read_text(encoding="utf-8", errors="replace"):
+        # Een versleutelde versie zonder de leesregel van 23 nov 2026: ouder, of geschreven door een ander programma.
+        # Een waarde met \n kan daarin anders geschreven staan; dat is geen wijziging op een andere computer (elke
+        # versie van dit script sinds 23 nov schrijft de leesregel). De leesbare versie is dan de waarheid; die wordt
+        # hieronder opnieuw versleuteld (1 dec 2026: bij Bart werd zo een RSA-sleutel in 21 bestanden herschreven).
+        return None
     lokaal = _lokaal(p)
     elders = _ontsleutel(v, prive)
     if elders == lokaal:
@@ -2145,6 +2168,12 @@ def status(map_: Path) -> dict:
 def mainframe_map(arg: str | None) -> Path:
     if arg:
         return Path(arg).expanduser().resolve()
+    # Het script staat zelf in <map>/overig/scripts: dat is de map waar het lid in werkt (1 dec 2026: op een
+    # computer met ook een testinstallatie wees staat.json naar die test, en zei /sleutel "nee" bij een
+    # sleutel die er net in stond).
+    hier = Path(__file__).resolve()
+    if hier.parent.name == "scripts" and hier.parent.parent.name == "overig":
+        return hier.parents[2]
     try:
         staat = json.loads((THUIS / ".mainframe-installer" / "staat.json").read_text(encoding="utf-8"))
         if staat.get("map"):
