@@ -467,6 +467,16 @@ def check_sleutels(m: Path, herstel: bool) -> dict:
         return uitkomst("sleutels", naam, FOUT, "De versleutelde sleutels passen niet bij je hoofdsleutel.",
                         door="lid", wat_nu=venster + " Het lid kiest daar Ik heb al een hoofdsleutel en plakt de "
                         "hoofdsleutel van zijn eerste computer.")
+    if st.get("leesbaar") and st.get("versleuteld") == st.get("bestanden"):
+        # Alleen voor wie zelf koos om zijn codes te vergrendelen (anders is `leesbaar` altijd 0).
+        return uitkomst("sleutels", naam, FOUT, "Je koos ervoor je codes te vergrendelen, maar er staat (weer) een "
+                        "leesbaar bestand met sleutels in je Mainframe-map.",
+                        door="script" if not herstel else "claude",
+                        wat_nu="Draai `python3 overig/scripts/mainframe_sleutels.py overzetten` (Windows: py). Dat "
+                               "haalt de leesbare versie pas weg als de versleutelde precies hetzelfde teruggeeft. "
+                               "Noemt de uitkomst een naam bij `verschil`, laat het lid die sleutel dan opnieuw "
+                               "invullen met /sleutel NAAM. Open of toon nooit een .env. Kies nooit zelf voor het "
+                               "lid met `kies ja` of `kies nee`: die vraag beantwoordt hij zelf.")
     return uitkomst("sleutels", naam, FOUT, f"{st.get('versleuteld')} van {st.get('bestanden')} sleutelbestanden zijn "
                     "versleuteld.", door="script" if not herstel else "claude", wat_nu=venster)
 
@@ -544,11 +554,13 @@ def check_stem(m: Path, sloten: dict | None) -> dict | None:
     if not sloten or not (sloten.get("open") or {}).get("jarvis", False):
         return None
     naam = "Jarvis heeft een stem"
+    # Via het sleutelscript: dat leest de leesbare .env, of de versleutelde versie als het lid zijn codes
+    # vergrendeld heeft. Alleen de lengte telt hier; de waarde komt nergens terecht.
     try:
-        tekst = (m / ".env").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        tekst = ""
-    if re.search(r"^\s*(?:export\s+)?(GEMINI_API_KEY|GOOGLE_API_KEY)\s*=\s*\S{10,}", tekst, re.M):
+        sleutels = sleutelmodule(m).lees(m)
+    except Exception:
+        sleutels = {}
+    if any(len(str(sleutels.get(n) or "").strip()) >= 10 for n in ("GEMINI_API_KEY", "GOOGLE_API_KEY")):
         return uitkomst("stem", naam, GOED, ernst="advies")
     return uitkomst("stem", naam, FOUT, "Er staat nog geen sleutel van Google voor Jarvis' stem.", ernst="advies",
                     door="lid", wat_nu="Zeg dat het lid `Mainframe wizard` in zijn Mainframe-map start (of /wizard typt) "
@@ -591,8 +603,9 @@ def meet(m: Path, herstel: bool = False) -> dict:
         "Draai `python3 overig/scripts/setup/self_test.py`, lees welke regel niet goed is en los die op.")
     doe(check_script, m, "veiligheid", "Er staan geen sleutels op de verkeerde plek",
         "overig/scripts/setup/security_check.py",
-        "Draai `python3 overig/scripts/setup/security_check.py`, en zet elke gevonden sleutel in .env. Toon de waarde "
-        "van een sleutel nooit in dit gesprek.")
+        "Draai `python3 overig/scripts/setup/security_check.py`. Haal elke gevonden sleutel uit het bestand waar hij "
+        "staat en laat het lid hem zelf invullen met /sleutel NAAM; dan staat hij versleuteld bij de andere "
+        "sleutels. Toon de waarde van een sleutel nooit in dit gesprek.")
     doe(check_stem, m, sloten)
 
     fout_kern = [c for c in controles if c["status"] == FOUT and c["ernst"] == "kern"]
