@@ -182,6 +182,13 @@ DOTENVX_VLAGGEN = ["--no-native", "--no-armor", "--no-1password", "--no-bitwarde
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 CREATE_NO_WINDOW = 0x08000000  # Windows: geen zwart venster bij curl
 
+
+def _geen_venster() -> dict:
+    """Extra argument voor subprocess op Windows: geen eigen consolevenster voor een programma waarvan we de
+    uitvoer zelf lezen. Elders leeg. Kijkt naar het echte platform, niet naar is_windows(): tests doen op de Mac
+    alsof het Windows is, en subprocess weigert creationflags buiten Windows."""
+    return {"creationflags": CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+
 OVERSLAAN_MAPPEN = {".git", "node_modules", ".venv", "venv", "__pycache__", ".next", "dist", "build",
                     ".cache", ".turbo", "site-packages", ".mainframe-installer"}
 NIET_MEE = (ACHTERVOEGSEL, ".example", ".sample", ".template", ".tmp", "-tmp", ".nieuw", ".keys")
@@ -297,8 +304,10 @@ def _dotenvx(args: list[str], prive: str | None = None, vlaggen: bool = True) ->
     if prive:
         omg["DOTENV_PRIVATE_KEY"] = prive
     try:
+        # Op Windows zonder eigen venster: start de app (pythonw, geen console) dit script, dan opende
+        # elke gelezen sleutel anders een zwart Terminal-venster (vier meldingen, 7 tot 10 dec 2026).
         r = subprocess.run([dotenvx(), *args, *(DOTENVX_VLAGGEN if vlaggen else [])],
-                           capture_output=True, text=True, timeout=120, env=omg)
+                           capture_output=True, text=True, timeout=120, env=omg, **_geen_venster())
     except (OSError, subprocess.SubprocessError) as fout:
         raise SleutelFout(f"dotenvx start niet: {type(fout).__name__}") from None
     if r.returncode != 0:
@@ -2074,7 +2083,7 @@ def _app_adres(map_: Path) -> tuple[str | None, str]:
         return None, ""
     try:
         r = subprocess.run([sys.executable, str(script), "start", "--geen-browser", "--map", str(map_)],
-                           capture_output=True, text=True, timeout=600)
+                           capture_output=True, text=True, timeout=600, **_geen_venster())
     except (OSError, subprocess.TimeoutExpired):
         return None, ""
     regels = (r.stdout or "").splitlines()
