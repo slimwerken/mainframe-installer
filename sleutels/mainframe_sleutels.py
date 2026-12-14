@@ -68,6 +68,30 @@ in het commando zelf gebruiken, zet hem dan tussen enkele aanhalingstekens, dan 
     python3 mainframe_sleutels.py draai -- curl -H 'Authorization: Bearer $NAAM' https://...
 In een eigen Python-script: `import mainframe_env` (staat naast dit script).
 
+Eigen sleutel per computer (10 dec 2026; ontwerp: projecten/mainframe-os/docs/eigen-sleutel-per-computer/).
+Elke computer krijgt een eigen sleutelpaar (`~/.config/mainframe/computer-sleutel`); de sleutelbestanden staan per
+computer versleuteld in `.mainframe/kluis/<id>/`, plus een keer voor de herstelcode. Een nieuwe computer krijgt
+pas iets na een ja op een computer die al werkt, of met de herstelcode. De gedeelde `.env.versleuteld` blijft
+gewoon bijgewerkt zolang er een hoofdsleutel is, zodat een computer op de vorige versie blijft werken; de
+hoofdsleutel gaat pas weg met `afronden --ja`. Alles JSON, nooit een sleutelwaarde:
+
+    python3 mainframe_sleutels.py computers [map]    # deze computer, de vertrouwde computers, wie wacht, de overstap
+    python3 mainframe_sleutels.py ronde [map]        # wat van andere computers binnenkwam verwerken (ook in bijwerken)
+    python3 mainframe_sleutels.py nieuwe-computer [map]
+                                                     # deze computer meldt zich aan; geeft de code om te vergelijken
+    python3 mainframe_sleutels.py goedkeuren <id> <code> [map]
+                                                     # ja op een nieuwe computer, met de code die die computer toont
+    python3 mainframe_sleutels.py intrekken <id> [map] --ja
+                                                     # computer kwijt: nieuwe kring, nieuwe herstelcode (alleen voor de app)
+    python3 mainframe_sleutels.py reset [map] --ja   # deze computer een nieuw sleutelpaar
+    python3 mainframe_sleutels.py herstelcode-nieuw [map] --ja
+                                                     # een nieuwe herstelcode (alleen voor de app)
+    python3 mainframe_sleutels.py herstelcode-bewaard [map]
+    python3 mainframe_sleutels.py herstelcode [map]  # stdin: de herstelcode; deze computer doet dan mee
+    python3 mainframe_sleutels.py afronden [map] --ja
+                                                     # de overstap af: de hoofdsleutel weg, na bewijs en een terugrol-proef
+    python3 mainframe_sleutels.py schijf             # staat de schijfversleuteling aan (aan, uit of onbekend)
+
 Een koppeling die een sleutel op deze computer zet, kan pas als er een hoofdsleutel is (Bart, 25 nov 2026):
 `invullen` stopt zonder hoofdsleutel met exitcode 5 en GEEN_HOOFDSLEUTEL=ja.
 
@@ -103,6 +127,31 @@ BIN = CONFIG / "bin"
 STAAT = CONFIG / "sleutels-staat.json"
 VORIGE = CONFIG / "vorige"          # kopie van een leesbare .env voor die is aangevuld
 ACHTERVOEGSEL = ".versleuteld"
+# Eigen sleutel per computer (10 dec 2026): staat dit, dan werken de functies hieronder op het bestand van deze
+# computer in .mainframe/kluis met de sleutel van deze computer. {"wortel": Path, "id": str, "prive": str}
+_KANAAL: dict | None = None
+
+# Twee schakelaars (14 dec 2026, b118): de proef met twee computers liet zien dat deze functies nog niet klaar
+# zijn (twee eigen kringen tegelijk, afronden te vroeg, drie bestanden bij een botsing). Uit = precies zoals b117:
+# de gedeelde hoofdsleutel en het gewone gelijkhouden van de app. Er is geen code weg; weer aan = True zetten,
+# samen met de schakelaars in de app (src/lib/sleutel-functies.ts) en de installer (wizard/stappen.py).
+#
+# - EIGEN_SLEUTEL_PER_COMPUTER: elke computer zijn eigen sleutel, herstelcode, ja op een andere computer,
+#   intrekken, resetten, afronden. Uit: geen eigen sleutel, geen kring, geen vertrouwd.json. Een computer die al
+#   alleen met zijn eigen sleutel werkt (geen hoofdsleutel meer), blijft zijn sleutels gewoon lezen.
+# - METEEN_NAAR_ALLE_COMPUTERS: na Opslaan meteen online, bevestigen wat binnenkwam, en per computer of hij er
+#   staat. Werkt alleen met een eigen sleutel per computer, dus ook uit.
+EIGEN_SLEUTEL_PER_COMPUTER = False
+METEEN_NAAR_ALLE_COMPUTERS = False
+KOMT_LATER = ("Dit komt later. Je sleutels werken zoals altijd met je hoofdsleutel, en je computers blijven "
+              "gelijk zoals je gewend bent. Er is niets veranderd")
+
+
+def _eis_eigen_sleutel_aan() -> None:
+    """Weigert (SleutelFout) als eigen sleutel per computer uit staat. Leest de schakelaar bij elke aanroep, zodat
+    een test hem aan kan zetten."""
+    if not EIGEN_SLEUTEL_PER_COMPUTER:
+        raise SleutelFout(KOMT_LATER)
 
 # De schakelaar "ENV-sleutels automatisch vergrendelen" (Bart, 21 nov 2026). Staat in de Mainframe-map,
 # zodat de app, de hook en dit script hetzelfde lezen. Geen bestand = aan.
@@ -306,8 +355,11 @@ def _dotenvx(args: list[str], prive: str | None = None, vlaggen: bool = True) ->
     try:
         # Op Windows zonder eigen venster: start de app (pythonw, geen console) dit script, dan opende
         # elke gelezen sleutel anders een zwart Terminal-venster (vier meldingen, 7 tot 10 dec 2026).
+        # dotenvx schrijft altijd UTF-8. Zonder encoding las Windows dat als cp1252: een waarde met een e met
+        # accent of een euroteken kwam anders terug, en opslaan werd geweigerd (gemeten 10 dec 2026, Windows-VM).
         r = subprocess.run([dotenvx(), *args, *(DOTENVX_VLAGGEN if vlaggen else [])],
-                           capture_output=True, text=True, timeout=120, env=omg, **_geen_venster())
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                           env=omg, **_geen_venster())
     except (OSError, subprocess.SubprocessError) as fout:
         raise SleutelFout(f"dotenvx start niet: {type(fout).__name__}") from None
     if r.returncode != 0:
@@ -341,6 +393,15 @@ def _alleen_ik(p: Path) -> None:
 
 
 def hoofdsleutel() -> str | None:
+    """De sleutel waarmee de versleutelde versies hier open gaan. In het eigen kanaal (eigen sleutel per
+    computer, 10 dec 2026) is dat de sleutel van deze computer; anders de gedeelde hoofdsleutel."""
+    if _KANAAL is not None:
+        return _KANAAL["prive"]
+    return _hoofdsleutel_bestand()
+
+
+def _hoofdsleutel_bestand() -> str | None:
+    """De gedeelde hoofdsleutel uit ~/.config/mainframe/sleutel, los van het kanaal."""
     try:
         for regel in SLEUTELBESTAND.read_text(encoding="utf-8").splitlines():
             regel = regel.strip()
@@ -369,6 +430,9 @@ def maak_hoofdsleutel() -> str:
     bestaand = hoofdsleutel()
     if bestaand:
         return bestaand
+    # Schijf niet versleuteld: toch de gedeelde hoofdsleutel, zoals voor 10 dec 2026 (besluit 10 dec, avond). De
+    # sleutels staan dan versleuteld in git; de app meldt rustig dat de schijf aan moet. Staat hij aan, dan doet
+    # ronde() de overstap naar een eigen sleutel vanzelf. Alleen de eigen sleutel wacht op de schijf.
     prive = secrets.token_hex(32)
     _dotenvx(["primitives", "derive", prive], vlaggen=False)   # controleert dat dotenvx hem accepteert
     CONFIG.mkdir(parents=True, exist_ok=True)
@@ -383,6 +447,10 @@ def bevestig_bewaard() -> None:
 
 
 def is_bewaard() -> bool:
+    if _KANAAL is not None:
+        # Eigen sleutel per computer: de sleutel van deze computer hoeft niemand te bewaren (reset kan altijd);
+        # wat bewaard moet worden is de herstelcode, en die heeft zijn eigen vinkje (herstel_bewaard).
+        return True
     return bool(_lees_staat().get("bewaard"))
 
 
@@ -568,6 +636,10 @@ def _vergelijk_met_dotenvx(p: Path, oud: dict[str, str], tekst: str) -> None:
 
 
 def versleuteld_pad(p: Path) -> Path:
+    """De versleutelde versie van `p`. In het eigen kanaal het bestand van deze computer in .mainframe/kluis,
+    anders `.env.versleuteld` ernaast (de gedeelde hoofdsleutel)."""
+    if _KANAAL is not None:
+        return kluis_pad(_KANAAL["wortel"], _KANAAL["id"], p)
     return p.with_name(p.name + ACHTERVOEGSEL)
 
 
@@ -628,7 +700,11 @@ def kandidaten(map_: Path) -> list[Path]:
 
 
 def versleutelde(map_: Path) -> list[Path]:
-    """Elke versleutelde .env in de map, ook als de leesbare versie (nog) ontbreekt."""
+    """Elke versleutelde .env in de map, ook als de leesbare versie (nog) ontbreekt. In het eigen kanaal de
+    bestanden van deze computer in .mainframe/kluis die onder deze map vallen."""
+    if _KANAAL is not None:
+        return [v for v in kluis_bestanden(_KANAAL["wortel"], _KANAAL["id"])
+                if _onder(_basis(v), Path(map_))]
     uit = []
     for wortel, mappen, bestanden in os.walk(map_):
         mappen[:] = _door(wortel, mappen)
@@ -685,7 +761,24 @@ def _schrijf_versleuteld(doel: Path, waarden: dict[str, str], prive: str) -> Non
     terugleest; anders blijft de vorige staan en noemt de fout alleen de namen."""
     waarden = {n: w for n, w in waarden.items() if n != "DOTENV_PUBLIC_KEY"}
     publiek = _dotenvx(["primitives", "derive", prive], vlaggen=False).strip().strip('"')
-    regels = [VORM_REGEL, f'DOTENV_PUBLIC_KEY="{publiek}"']
+    eigen = _KANAAL is not None and _is_eigen_kluis(doel)
+    alles = dict(waarden)
+    laag: dict[str, str] | None = None
+    if eigen:
+        # De sleutels die niet op elke computer staan (bijvoorbeeld de Hostinger-code) staan in een eigen laag.
+        d = vertrouwd(_KANAAL["wortel"])
+        apart = beperkte_namen(d)
+        laag = {n: w for n, w in waarden.items() if n in apart}
+        waarden = {n: w for n, w in waarden.items() if n not in apart}
+        if _ik_beperkt(_KANAAL["wortel"], d):
+            laag = None                           # die laag schrijven alleen computers zonder uitsluitingen
+    inhoud_regel = _inhoud_regel(doel, waarden, publiek) if eigen else None
+    if eigen and _al_zo(doel, inhoud_regel):
+        # Het bestand van deze computer heeft al precies deze namen en waarden: niet opnieuw versleutelen.
+        _schrijf_laag(doel, laag, publiek)
+        _verspreid(_basis(doel), alles)
+        return
+    regels = [VORM_REGEL] + ([inhoud_regel] if inhoud_regel else []) + [f'DOTENV_PUBLIC_KEY="{publiek}"']
     regels += [_regel_voor_dotenvx(naam, waarde) for naam, waarde in waarden.items()]
     with tempfile.TemporaryDirectory(prefix="mainframe-sleutels-") as werk:
         _alleen_ik(Path(werk))
@@ -702,9 +795,24 @@ def _schrijf_versleuteld(doel: Path, waarden: dict[str, str], prive: str) -> Non
         raise SleutelFout(f"de versleutelde versie zou afwijken voor {', '.join(anders)}; er is niets veranderd",
                           anders)
     _schrijf_veilig(doel, inhoud.encode("utf-8"))
+    # Eigen kanaal: het bestand van deze computer is bijgewerkt, dus ook de andere computers, de herstelcode en
+    # (zolang de hoofdsleutel hier staat) de gedeelde .env.versleuteld voor computers op de oude versie.
+    if eigen:
+        _schrijf_laag(doel, laag, publiek)
+        _verspreid(_basis(doel), alles)
 
 
 def _ontsleutel(doel: Path, prive: str) -> dict[str, str]:
+    """Namen en waarden uit een versleuteld bestand. Een kluisbestand (s-...kluis) leest samen met zijn laag
+    (b-...kluis, de sleutels die niet op elke computer staan, zie _schrijf_voor); de laag wint."""
+    uit = _ontsleutel_een(doel, prive)
+    laag = _laag_van(Path(doel))
+    if laag is not None and laag.is_file():
+        uit.update(_ontsleutel_een(laag, prive))
+    return uit
+
+
+def _ontsleutel_een(doel: Path, prive: str) -> dict[str, str]:
     # Een eigen lege map voor het sleutelbestand van dotenvx: /dev/null bestaat niet op Windows.
     with tempfile.TemporaryDirectory(prefix="mainframe-sleutels-") as werk:
         try:
@@ -961,7 +1069,13 @@ def _vingers(prive: str, waarden: dict[str, str]) -> dict[str, str]:
 
 
 def _bestand_vinger(p: Path) -> str:
-    return hashlib.sha256(p.read_bytes()).hexdigest()
+    """Een afdruk van het bestand; bij een kluisbestand met zijn laag erbij (verandert alleen de laag, dan is
+    het toch iets nieuws van een andere computer)."""
+    h = hashlib.sha256(p.read_bytes())
+    laag = _laag_van(Path(p))
+    if laag is not None and laag.is_file():
+        h.update(b"\0laag\0" + laag.read_bytes())
+    return h.hexdigest()
 
 
 def _gelijk_basis(v: Path) -> dict | None:
@@ -1203,6 +1317,9 @@ def _rel(p: Path, map_: Path) -> str:
 
 
 def _basis(v: Path) -> Path:
+    eigen = _basis_van_kluis(v)
+    if eigen is not None:
+        return eigen
     return v.with_name(v.name[:-len(ACHTERVOEGSEL)])
 
 
@@ -1344,7 +1461,7 @@ def _verhuis_app_lokaal(map_: Path, p: Path, prive: str) -> tuple[str, list[str]
 
 
 def _loop(map_: Path, prive: str, alleen_keuze: bool = False, vervang=False, jong_s: int = 0,
-          alles_melden: bool = False, deze_wint: bool = False) -> tuple[dict, dict, list]:
+          alles_melden: bool = False, deze_wint: bool = False, overslaan=frozenset()) -> tuple[dict, dict, list]:
     """Loopt elk leesbaar sleutelbestand langs en doet per bestand wat bij de keuze van het lid hoort.
 
     - Valt het onder de keuze ja (hoort_weg): de versleutelde versie bijwerken, bewijzen, de leesbare weg.
@@ -1359,6 +1476,8 @@ def _loop(map_: Path, prive: str, alleen_keuze: bool = False, vervang=False, jon
     ja = keuze_alleen_versleuteld(map_) is True and vergrendelen_aan(map_)
     for p in kandidaten(map_):
         naam = _rel(p, map_)
+        if naam in overslaan:
+            continue
         try:
             with _slot(p):
                 if hoort_weg(p, map_):
@@ -1492,10 +1611,71 @@ def bijwerken(map_: Path, deze_wint: bool = False) -> dict[str, str]:
     versie zette (zie samenvoegen). `deze_wint`: na een botsing geldt de leesbare .env van deze computer."""
     if not vergrendelen_aan(map_):
         return {}
+    uit: dict[str, str] = {}
     prive = hoofdsleutel()
-    if not prive:
-        return {}
-    return _loop(map_, prive, jong_s=BIJWERKEN_JONG_S, deze_wint=deze_wint)[0]
+    if prive:
+        # De gedeelde .env.versleuteld, precies zoals voor 10 dec 2026: computers op de oude versie blijven werken.
+        uit.update(_loop(map_, prive, jong_s=BIJWERKEN_JONG_S, deze_wint=deze_wint)[0])
+    # Lukte de gedeelde versie niet (een botsing, een lege .env over een volle versie), dan blijft het eigen
+    # bestand van dat sleutelbestand deze ronde staan: anders gaat een halve stand naar de andere computers.
+    mis = frozenset(n for n, w in uit.items() if w.startswith("niet gedaan"))
+    # Eigen sleutel per computer: de overstap, de kring, en daarna het bestand van deze computer.
+    try:
+        r = ronde(map_)
+    except Exception as fout:  # noqa: BLE001 - de eigen-sleutelronde mag het gewone bijwerken nooit laten vallen
+        r = {"stand": "fout"}
+        uit["eigen sleutel"] = f"niet gedaan: {_kort(fout)}"
+    # Uit het eigen kanaal alleen wat het lid moet weten (een fout of iets van een andere computer); het eigen
+    # bestand bijhouden is binnenwerk, net als voor 10 dec 2026 het opnieuw versleutelen zonder melding.
+    def meld(naam: str, wat: str) -> None:
+        if wat.startswith("niet gedaan") or "andere computer" in wat:
+            uit[naam] = wat
+    for naam, wat in (r.get("bestanden") or {}).items():
+        meld(naam, wat)
+    try:
+        _bijwerken_eigen(map_, r, uit, mis, deze_wint, meld)
+    except Exception as fout:  # noqa: BLE001 - het eigen kanaal mag het gewone bijwerken nooit laten vallen
+        uit["eigen sleutel"] = f"niet gedaan: {_kort(fout)}"
+    return uit
+
+
+def _bijwerken_eigen(map_: Path, r: dict, uit: dict[str, str], mis: frozenset, deze_wint: bool, meld) -> None:
+    """Het eigen kanaal van bijwerken (eigen sleutel per computer); los zodat een fout hier niets anders raakt."""
+    wortel = computer_wortel(map_)
+    a = actief(wortel) if r.get("stand") == "actief" else None
+    if a:
+        with _in_kanaal(wortel, a[0], a[1]):
+            for naam, wat in _loop(map_, a[1], jong_s=BIJWERKEN_JONG_S, deze_wint=deze_wint,
+                                   overslaan=mis)[0].items():
+                meld(naam, wat)
+            _splits_eigen(wortel, a[0], a[1])
+        # Lukte het verspreiden een keer niet (dotenvx even weg), dan nu alsnog. Wat al precies zo staat, wordt
+        # niet opnieuw geschreven (zie _schrijf_voor), dus geen nieuwe versies in git.
+        try:
+            d = vertrouwd(wortel)
+            if d is not None:
+                ontvangers = _ontvangers(d, a[0])
+                for p, waarden in _alle_basissen(wortel, a[0], a[1]).items():
+                    for id_, pub in ontvangers.items():
+                        _schrijf_voor(kluis_pad(wortel, id_, p), waarden, pub)
+        except (SleutelFout, OSError, UnicodeDecodeError) as fout:
+            uit["andere computers"] = f"niet gedaan: {_kort(fout)}"
+
+
+def _splits_eigen(wortel: Path, id_: str, prive: str) -> None:
+    """Een eigen bestand van voor de laag (ronde 3) met een naam erin die niet overal hoort: een keer opnieuw
+    schrijven, dan staat die naam in de laag. Alleen op een computer zonder uitsluitingen."""
+    d = vertrouwd(wortel)
+    if _ik_beperkt(wortel, d):
+        return
+    apart = beperkte_namen(d)
+    for v in kluis_bestanden(wortel, id_):
+        with _zonder_kanaal():
+            hoofd = _ontsleutel_een(v, prive)
+        if apart & set(hoofd):
+            with _zonder_kanaal():
+                alles = _ontsleutel(v, prive)
+            _schrijf_versleuteld(v, alles, prive)
 
 
 def terug(map_: Path) -> dict[str, str]:
@@ -1880,9 +2060,14 @@ _ENV_NAAM = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 def _stempel(p: Path):
     try:
         st = p.stat()
-        return st.st_mtime_ns, st.st_size
     except OSError:
         return None
+    laag = _laag_van(Path(p))
+    if laag is not None:
+        with contextlib.suppress(OSError):
+            lst = laag.stat()
+            return st.st_mtime_ns, st.st_size, lst.st_mtime_ns, lst.st_size
+    return st.st_mtime_ns, st.st_size
 
 
 def lees(map_: Path) -> dict[str, str]:
@@ -1895,6 +2080,11 @@ def lees(map_: Path) -> dict[str, str]:
         waarden = parse(p.read_text(encoding="utf-8"))
         waarden.pop("DOTENV_PUBLIC_KEY", None)
         return waarden
+    if _KANAAL is None:
+        kanaal = _eigen_kanaal(map_, p)
+        if kanaal is not None:
+            with kanaal:
+                return lees(map_)
     v = versleuteld_pad(p)
     stempel = _stempel(v)
     if stempel is None:
@@ -1909,6 +2099,23 @@ def lees(map_: Path) -> dict[str, str]:
     waarden = {n: w for n, w in _ontsleutel(v, prive).items() if isinstance(w, str)}
     _TUSSENSTAND[str(v)] = (merk, dict(waarden))
     return waarden
+
+
+def _weiger_hier(map_: Path, namen: set[str]) -> None:
+    """Op een computer met uitsluitingen (een server) geen sleutel zetten of weghalen die daar niet hoort: die
+    hoort op je eigen computer, en hier zou hij nooit bij de rest komen."""
+    wortel = computer_wortel(map_)
+    if not (wortel / VERTROUWD).is_file():
+        return
+    d = vertrouwd(wortel)
+    dc = deze_computer(wortel)
+    if not dc:
+        return
+    mis = sorted(namen & niet_voor(d, dc["id"], wortel)) or \
+        (sorted(namen & beperkte_namen(d)) if niet_voor(d, dc["id"], wortel) else [])
+    if mis:
+        raise SleutelFout(f"{', '.join(mis)} hoort niet op deze computer; zet hem op je eigen computer. "
+                          "Er is niets veranderd", mis)
 
 
 def _pas_tekst_aan(tekst: str, zet_: dict[str, str], weg: list[str]) -> str:
@@ -1964,6 +2171,12 @@ def zet(map_: Path, zet: dict[str, str] | None = None, weg: list[str] | None = N
             raise SleutelFout(f"{naam}: deze waarde is niet op te slaan; er is niets veranderd", [naam])
     map_ = Path(map_)
     p = map_ / ".env"
+    _weiger_hier(map_, set(nieuw) | set(weg))
+    if _KANAAL is None:
+        kanaal = _eigen_kanaal(map_, p)
+        if kanaal is not None:
+            with kanaal:
+                return _zet_functie(map_, nieuw, weg)   # de parameter `zet` verbergt de functie
     v = versleuteld_pad(p)
     prive = hoofdsleutel()
     geen_sleutel = SleutelFout("je sleutels staan versleuteld en de hoofdsleutel staat niet op deze computer; "
@@ -2029,6 +2242,9 @@ def zet(map_: Path, zet: dict[str, str] | None = None, weg: list[str] | None = N
         raise SleutelFout(f"schrijven lukte niet ({type(fout).__name__}); er is niets veranderd") from None
     finally:
         _TUSSENSTAND.clear()
+
+
+_zet_functie = zet
 
 
 _SCHILLEN = {"sh", "bash", "zsh", "dash", "fish", "ksh", "cmd", "powershell", "pwsh"}
@@ -2133,10 +2349,426 @@ def invullen(map_: Path, naam: str, dienst: str = "", wacht_s: int = 900) -> int
             gelukt = vergrendelen_aan(map_) and v.exists() and v.stat().st_mtime >= time.time() - 60
             print(f"OPGESLAGEN={naam}")
             print("VERGRENDELD=" + ("ja" if gelukt else "nee" if vergrendelen_aan(map_) else "uit"))
+            # De app zet hem na Opslaan meteen online (verspreid); hier het overzicht per computer.
+            if METEEN_NAAR_ALLE_COMPUTERS:
+                with contextlib.suppress(Exception):
+                    druk_per_computer(wacht_per_computer(map_, naam, 30))
             return 0
     print("NIET_OPGESLAGEN")
     print("Er is geen sleutel opgeslagen. Typ /sleutel opnieuw als je verder wilt.")
     return 4
+
+
+# ---------- meteen naar al je computers (10 dec 2026, ronde 3) ----------
+# Na Opslaan gaan alleen de sleutelbestanden (versleuteld) meteen online, los van het gewone gelijkhouden dat
+# open werk pas na twee minuten rust vastlegt. Elke computer die ze binnenkrijgt, zet een bevestiging in git
+# (.mainframe/computers/<id>.ontvangen: per bestand een korte afdruk van de inhoudsregel, nooit een waarde). Zo
+# ziet de computer die de sleutel zette per computer of hij er staat.
+ONTVANGEN = ".ontvangen"
+GIT_SLOT = "mainframe-gelijk.lock"           # zelfde slot als het gelijkhouden van de app (twee-computers.ts)
+
+
+def _git(wortel: Path, *args: str, timeout: int = 120, rauw: bool = False) -> tuple[int, str, str]:
+    """git in deze map. rauw: de uitvoer niet bijknippen (git status --porcelain begint met een spatie)."""
+    # GCM_INTERACTIVE=never: op Windows wacht Git Credential Manager anders zonder opgeslagen login op een
+    # inlogvenster dat in de achtergrond nooit komt (gemeten 11 dec 2026: hing tot de tijdslimiet). Met een
+    # opgeslagen login verandert er niets.
+    omg = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+    try:
+        r = subprocess.run(["git", "-C", str(wortel), *args], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=timeout, env=omg, **_geen_venster())
+    except (OSError, subprocess.TimeoutExpired) as fout:
+        return 1, "", type(fout).__name__
+    uit = r.stdout or ""
+    return r.returncode, (uit if rauw else uit.strip()), (r.stderr or "").strip()
+
+
+def _pid_leeft(pid: int) -> bool:
+    """Draait dit proces nog op deze computer? Bij twijfel ja (dan geldt alleen de leeftijd van het slot)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # Niet os.kill(pid, 0): op Windows is signaal 0 een Ctrl+C.
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = wintypes.HANDLE      # een handle is pointer-breed, niet een int
+        k.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        k.CloseHandle.argtypes = (wintypes.HANDLE,)
+        h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ctypes.get_last_error() != 87  # 87: geen geldig proces; geen toegang (5) betekent: hij bestaat
+        try:
+            code = wintypes.DWORD()
+            if not k.GetExitCodeProcess(h, ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            k.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _slot_verlaten(pad: Path) -> bool:
+    """Een slot is verlaten als het ouder is dan drie minuten, of als het proces dat hem zette er niet meer is
+    (11 dec 2026: de app werd midden in een ronde gesloten en een sleutel uit de terminal bleef drie minuten
+    hangen en ging toen niet online)."""
+    if time.time() - pad.stat().st_mtime > 180:
+        return True
+    try:
+        pid = int(pad.read_text(encoding="utf-8").split()[0])
+    except (OSError, ValueError, IndexError):
+        return False  # net aangemaakt en nog leeg: dat is een levend proces
+    return pid != os.getpid() and not _pid_leeft(pid)
+
+
+@contextlib.contextmanager
+def _git_slot(wortel: Path, wacht_s: float = 90):
+    """Een slot per git-map, gedeeld met het gelijkhouden van de app: nooit twee keer tegelijk vastleggen,
+    samenvoegen of online zetten. Een slot van een proces dat er niet meer is, of ouder dan drie minuten, telt niet."""
+    code, gitmap, _ = _git(wortel, "rev-parse", "--git-dir", timeout=20)
+    if code != 0:
+        raise SleutelFout("dit is geen git-map")
+    pad = Path(gitmap) if Path(gitmap).is_absolute() else Path(wortel) / gitmap
+    pad = pad / GIT_SLOT
+    eind = time.time() + wacht_s
+    while True:
+        try:
+            fd = os.open(str(pad), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.write(fd, f"{os.getpid()} {time.time():.0f}\n".encode())
+            os.close(fd)
+            break
+        except FileExistsError:
+            with contextlib.suppress(OSError):
+                if _slot_verlaten(pad):
+                    pad.unlink()
+                    continue
+            if time.time() > eind:
+                raise SleutelFout("je Mainframe is net bezig met gelijkhouden; het gaat zo vanzelf") from None
+            time.sleep(0.3)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            pad.unlink()
+
+
+def _wie(wortel: Path) -> list[str]:
+    code, naam, _ = _git(wortel, "config", "user.name", timeout=10)
+    return [] if code == 0 and naam else ["-c", "user.name=Mainframe", "-c", "user.email=mainframe@lokaal"]
+
+
+def _bovenstroom(wortel: Path) -> tuple[str, str] | None:
+    code, up, _ = _git(wortel, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", timeout=10)
+    if code == 0 and "/" in up:
+        return up, up.split("/", 1)[1]
+    code, tak, _ = _git(wortel, "rev-parse", "--abbrev-ref", "HEAD", timeout=10)
+    if code != 0 or not tak or tak == "HEAD":
+        return None
+    if _git(wortel, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{tak}", timeout=10)[0] != 0:
+        return None
+    return f"origin/{tak}", tak
+
+
+def _andere_computers(wortel: Path) -> list[str]:
+    d = vertrouwd(wortel)
+    dc = deze_computer(wortel)
+    if d is None or not dc:
+        return []
+    return [i for i in _ontvangers(d, dc["id"]) if i != HERSTEL]
+
+
+def _sleutel_paden(wortel: Path) -> list[str]:
+    """De veranderde of nieuwe sleutelbestanden (alleen versleuteld en openbaar), relatief en met /."""
+    code, uit, _ = _git(wortel, "status", "--porcelain", "-z", "--untracked-files=all", "--",
+                        KLUIS.as_posix(), COMPUTERS.as_posix(), ":(glob)**/.env.versleuteld", timeout=60, rauw=True)
+    if code != 0:
+        return []
+    paden = []
+    delen = uit.split("\0")
+    i = 0
+    while i < len(delen):
+        regel = delen[i]
+        i += 1
+        if len(regel) < 4:
+            continue
+        if regel[0] in "RC":
+            i += 1                                # het oude pad van een hernoeming volgt
+        pad = regel[3:]
+        naam = pad.rsplit("/", 1)[-1]
+        if pad.startswith(KLUIS.as_posix() + "/") and naam.endswith(".kluis"):
+            paden.append(pad)
+        elif pad.startswith(COMPUTERS.as_posix() + "/") and (naam.endswith((".pub", ".ingetrokken", ".json"))
+                                                             or naam.endswith(ONTVANGEN)):
+            paden.append(pad)
+        elif naam == ".env.versleuteld":
+            paden.append(pad)
+    return paden
+
+
+def zet_online(wortel: Path, bericht: str) -> dict:
+    """Leg alleen de sleutelbestanden vast en zet ze online. Ander werk in de map blijft precies staan: dat legt
+    het gelijkhouden vast als je ermee stopt. Botst er iets, dan breken we af en doet de gewone ronde het."""
+    wortel = Path(wortel)
+    if (wortel / "projecten" / "mainframe-os" / "product").exists():
+        return {"online": "ontwikkelmap"}         # de broncode van Mainframe OS zelf blijft met rust
+    if not (wortel / ".git").exists():
+        return {"online": "geen git"}
+    with _git_slot(wortel):
+        # Loopt er een samenvoeging, rebase of cherry-pick van het lid zelf, of staat HEAD los: niets aanraken.
+        code, gitmap, _ = _git(wortel, "rev-parse", "--git-dir", timeout=20)
+        gm = Path(gitmap) if Path(gitmap).is_absolute() else wortel / gitmap
+        if code != 0 or any((gm / n).exists() for n in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+                                                          "rebase-merge", "rebase-apply")):
+            return {"online": "later"}
+        if _git(wortel, "symbolic-ref", "-q", "HEAD", timeout=10)[0] != 0:
+            return {"online": "later"}
+        # Met een computer: niets vastleggen (zoals het gelijkhouden van de app met een computer).
+        if not _andere_computers(wortel):
+            return {"online": "een computer"}
+        if _git(wortel, "remote", "get-url", "origin", timeout=10)[0] != 0:
+            return {"online": "geen online plek"}
+        paden = _sleutel_paden(wortel)
+        if paden:
+            if _git(wortel, "add", "-A", "--", *paden, timeout=60)[0] != 0:
+                return {"online": "niet gelukt", "fout": "vastleggen lukte niet"}
+            code, _o, fout = _git(wortel, *_wie(wortel), "commit", "-q", "--no-verify", "-m", bericht, "--only",
+                                  "--", *paden, timeout=120)
+            if code != 0 and "nothing" not in (_o + fout).lower():
+                return {"online": "niet gelukt", "fout": "vastleggen lukte niet"}
+        for _poging in range(3):
+            if _git(wortel, "fetch", "-q", "origin", timeout=60)[0] != 0:
+                return {"online": "niet bereikbaar", "vastgelegd": len(paden)}
+            bs = _bovenstroom(wortel)
+            if bs is None:
+                return {"online": "geen tak online", "vastgelegd": len(paden)}
+            up, tak = bs
+            achter = _git(wortel, "rev-list", "--count", f"HEAD..{up}", timeout=20)[1]
+            if achter not in ("", "0"):
+                code, _o, _f = _git(wortel, *_wie(wortel), "merge", "--no-edit", up, timeout=300)
+                if code != 0:
+                    _git(wortel, "merge", "--abort", timeout=60)   # niets half laten staan; niets te doen = ook goed
+                    return {"online": "later", "vastgelegd": len(paden)}
+            voor = _git(wortel, "rev-list", "--count", f"{up}..HEAD", timeout=20)[1]
+            if voor in ("", "0"):
+                return {"online": "klaar", "vastgelegd": len(paden)}
+            if _git(wortel, "push", "-q", "origin", f"HEAD:{tak}", timeout=300)[0] == 0:
+                _git(wortel, "fetch", "-q", "origin", timeout=60)
+                return {"online": "klaar", "vastgelegd": len(paden)}
+        return {"online": "later", "vastgelegd": len(paden)}
+
+
+def _inhoud_afdruk(v: Path) -> str | None:
+    try:
+        for regel in v.read_text(encoding="utf-8").splitlines():
+            if regel.startswith(_INHOUD):
+                return hashlib.sha256(regel.encode()).hexdigest()[:16]
+    except (OSError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def _afdrukken(wortel: Path, id_: str) -> dict[str, str]:
+    uit = {}
+    try:
+        for v in sorted((Path(wortel) / KLUIS / id_).iterdir()):
+            if v.name.endswith(".kluis") and v.name[:2] in ("s-", LAAG_BEGIN):
+                a = _inhoud_afdruk(v)
+                if a:
+                    uit[v.name] = a
+    except OSError:
+        pass
+    return uit
+
+
+def verspreid(map_: Path) -> dict:
+    """Na Opslaan: het eigen bestand en dat van elke andere computer bij (bijwerken), en meteen online."""
+    if not METEEN_NAAR_ALLE_COMPUTERS:
+        return {"ok": True, "online": "uit"}
+    wortel = computer_wortel(map_)
+    try:
+        bijwerken(wortel)
+    except Exception:  # noqa: BLE001 - dan gaat online wat er al staat; de gewone ronde doet de rest
+        pass
+    # Ook deze computer bevestigt zijn eigen nieuwe bestand, in dezelfde versie: anders staat hij op de andere
+    # computers als "komt" tot hij zelf weer een ronde doet (gemeten 11 dec 2026).
+    with contextlib.suppress(Exception):
+        ontvangen(wortel, online=False)
+    dc = deze_computer(wortel)
+    uit = zet_online(wortel, f"Mainframe: sleutels bijgewerkt op {dc['naam'] if dc else 'deze computer'}")
+    return {"ok": True, **uit}
+
+
+def ontvangen(map_: Path, online: bool = True) -> dict:
+    """Op de computer die de sleutels binnenkreeg: bevestigen wat hier staat en te openen is. Alleen als er iets
+    veranderde (anders geen nieuwe versie in git)."""
+    if not METEEN_NAAR_ALLE_COMPUTERS:
+        return {"ok": True, "stand": "geen"}
+    wortel = computer_wortel(map_)
+    a = actief(wortel)
+    if a is None:
+        return {"ok": True, "stand": "geen"}
+    id_, prive = a
+    pad = Path(wortel) / COMPUTERS / f"{id_}{ONTVANGEN}"
+    try:
+        vorig = json.loads(pad.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        vorig = {}
+    alle = _afdrukken(wortel, id_)
+    if isinstance(vorig, dict) and vorig.get("alle") == alle:
+        return {"ok": True, "stand": "al bevestigd"}      # niets nieuws: niet ontsleutelen
+    # Houdt deze computer nog een leesbare versie (bijvoorbeeld een leesbare .env), dan is die de bron: eerst
+    # samenvoegen met wat er binnenkwam. Anders heet hij binnen, maar leest de app hem pas bij de volgende
+    # ronde, tot tien minuten later (gemeten 11 dec 2026).
+    if any((b := _basis_van_kluis(v)) is not None and b.is_file() for v in kluis_bestanden(wortel, id_)):
+        with contextlib.suppress(Exception):
+            bijwerken(wortel)
+        alle = _afdrukken(wortel, id_)
+    afdruk = {}
+    with _zonder_kanaal():
+        for v in kluis_bestanden(wortel, id_):
+            try:
+                _ontsleutel(v, prive)             # alleen wat hier echt opengaat telt als binnen
+            except SleutelFout:
+                continue
+            for w in (v, _laag_van(v)):
+                if w is not None and w.is_file():
+                    a_ = _inhoud_afdruk(w)
+                    if a_:
+                        afdruk[w.name] = a_
+    if isinstance(vorig, dict) and vorig.get("bestanden") == afdruk:
+        if vorig.get("alle") != alle:                  # alleen de vergelijking bijwerken, geen nieuwe versie online
+            _schrijf_json(pad, {**vorig, "alle": alle})
+        return {"ok": True, "stand": "al bevestigd"}
+    _schrijf_json(pad, {"versie": 1, "id": id_, "bestanden": afdruk, "alle": alle,
+                        "op": time.strftime("%Y-%m-%dT%H:%M:%S"), "t": round(time.time(), 3)})
+    uit = zet_online(wortel, f"Mainframe: sleutels binnen op {deze_computer(wortel)['naam']}") if online else {}
+    return {"ok": True, "stand": "bevestigd", **uit}
+
+
+def _lees_bevestiging(wortel: Path, id_: str, up: str | None) -> dict | None:
+    """De bevestiging van een computer: de nieuwste van wat hier staat en wat online staat."""
+    kandidaten = []
+    if up:                                        # eerst online: bij gelijke tijd wint die (nieuwer of gelijk)
+        code, tekst, _ = _git(wortel, "show", f"{up}:{(COMPUTERS / (id_ + ONTVANGEN)).as_posix()}", timeout=20)
+        if code == 0:
+            with contextlib.suppress(ValueError):
+                kandidaten.append(json.loads(tekst))
+    with contextlib.suppress(OSError, ValueError):
+        kandidaten.append(json.loads((Path(wortel) / COMPUTERS / f"{id_}{ONTVANGEN}").read_text(encoding="utf-8")))
+    kandidaten = [k for k in kandidaten if isinstance(k, dict) and isinstance(k.get("bestanden"), dict)]
+
+    def tijd(k: dict) -> float:
+        try:
+            return float(k.get("t") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    return max(kandidaten, key=tijd) if kandidaten else None
+
+
+def per_computer(map_: Path, naam: str | None = None, ververs: bool = False) -> dict:
+    """Per computer: staat er (bevestigd), komt (nog niet bevestigd: staat hij uit, dan zodra hij aan staat),
+    bewust-niet (deze naam hoort daar niet), of onbekend (die computer bevestigt nog niets: een oudere versie)."""
+    if not METEEN_NAAR_ALLE_COMPUTERS:
+        return {"ok": True, "computers": []}
+    wortel = computer_wortel(map_)
+    d = vertrouwd(wortel)
+    dc = deze_computer(wortel)
+    if d is None or not dc:
+        return {"ok": True, "computers": []}
+    if ververs and _git(wortel, "remote", "get-url", "origin", timeout=10)[0] == 0:
+        _git(wortel, "fetch", "-q", "origin", timeout=30)
+    bs = _bovenstroom(wortel) if (Path(wortel) / ".git").exists() else None
+    up = bs[0] if bs else None
+    lijst = []
+    for id_, w in sorted((d.get("computers") or {}).items()):
+        if not isinstance(w, dict) or _is_ingetrokken(d, id_, w.get("pub")):
+            continue
+        info = _lees_pub(wortel, id_) or {}
+        rij = {"id": id_, "naam": str(info.get("naam") or w.get("naam") or id_)[:60], "deze": id_ == dc["id"],
+               "server": is_server(d, id_, wortel), "gezien": info.get("gezien")}
+        if id_ == dc["id"]:
+            rij["stand"] = "deze"
+        elif naam and naam in niet_voor(d, id_, wortel):
+            rij["stand"] = "bewust-niet"
+        else:
+            verwacht = _afdrukken(wortel, id_)
+            bev = _lees_bevestiging(wortel, id_, up)
+            if bev is None:
+                rij["stand"] = "onbekend"
+            elif all(bev["bestanden"].get(n) == a for n, a in verwacht.items()):
+                rij["stand"] = "staat-er"
+            else:
+                rij["stand"] = "komt"
+        lijst.append(rij)
+    return {"ok": True, "naam": naam, "computers": lijst}
+
+
+PER_COMPUTER_TEKST = {"deze": "staat er (deze computer)", "staat-er": "staat er",
+                      "komt": "komt zodra hij aan staat", "bewust-niet": "bewust niet (hoort daar niet)",
+                      "onbekend": "zegt het nog niet (werk die computer bij)"}
+
+
+def wacht_per_computer(map_: Path, naam: str | None, wacht_s: int = 30) -> dict:
+    """Een paar keer kijken tot elke computer die aan staat hem heeft."""
+    eind = time.time() + max(0, wacht_s)
+    while True:
+        uit = per_computer(map_, naam, ververs=True)
+        open_ = [c for c in uit["computers"] if c["stand"] == "komt"]
+        if not open_ or time.time() >= eind:
+            return uit
+        time.sleep(3)
+
+
+def invoer(map_: Path, naam: str, wacht_s: int = 30) -> int:
+    """Een sleutel invullen in je eigen terminal (Orca of VS Code), met verborgen invoer: wat je plakt komt nooit
+    in beeld en nooit in een gesprek met je AI. Daarna meteen naar al je computers, met het overzicht per computer.
+    Weigert als er geen echte terminal is: dan zou de invoer zichtbaar kunnen worden."""
+    if not NAAM_PATROON.match(naam or ""):
+        print("Die naam kan niet. Gebruik hoofdletters, cijfers en _, bijvoorbeeld PLUGANDPAY_TOKEN.")
+        return 2
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("GEEN_TERMINAL=ja")
+        print("Dit werkt alleen in je eigen terminal (in Orca of VS Code), niet in het gesprek met je AI. Er is "
+              "niets veranderd.")
+        return 3
+    import getpass
+    try:
+        waarde = getpass.getpass(f"Plak je {naam} en druk op Enter (je ziet niets verschijnen): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\nGestopt. Er is niets veranderd.")
+        return 4
+    if not waarde:
+        print("Er is niets ingevuld. Er is niets veranderd.")
+        return 4
+    try:
+        zet(map_, {naam: waarde})
+    except SleutelFout as fout:
+        print(f"Dat lukte niet: {fout}")
+        return 1
+    finally:
+        waarde = ""
+    print(f"OPGESLAGEN={naam}")
+    if not METEEN_NAAR_ALLE_COMPUTERS:
+        # Uit (b118): je andere computers krijgen hem met het gewone gelijkhouden, zoals in b117.
+        return 0
+    print("Naar je andere computers...", flush=True)
+    v = verspreid(map_)
+    if v.get("online") not in ("klaar", "een computer"):
+        print(f"ONLINE={v.get('online')}")
+    druk_per_computer(wacht_per_computer(map_, naam, wacht_s))
+    return 0
+
+
+def druk_per_computer(uit: dict) -> None:
+    for c in uit.get("computers") or []:
+        print(f"COMPUTER={c['naam']}: {PER_COMPUTER_TEKST.get(c['stand'], c['stand'])}")
 
 
 def status(map_: Path) -> dict:
@@ -2194,6 +2826,1375 @@ def mainframe_map(arg: str | None) -> Path:
                 or (kandidaat / "CLAUDE.md").exists():
             return kandidaat
     return Path.cwd()
+
+
+# ---------- eigen sleutel per computer (10 december 2026) ----------
+#
+# Ontwerp: projecten/mainframe-os/docs/eigen-sleutel-per-computer/ONTWERP.md. Kort:
+#
+# - Elke computer heeft een eigen sleutelpaar. De privesleutel staat in ~/.config/mainframe/computer-sleutel en
+#   verlaat die computer nooit. De openbare sleutel staat in git: .mainframe/computers/<id>.pub (id uit
+#   .mainframe/deze-computer.json, dezelfde die de app gebruikt).
+# - Per sleutelbestand en per ontvanger een versleutelde versie: .mainframe/kluis/<id>/s-<pad>.kluis, en voor de
+#   herstelcode .mainframe/kluis/herstel/... Bewust NIET .env.versleuteld.<id>: een computer op de oude versie
+#   ziet alles wat met .env. begint als leesbare .env (is_env_naam) en zou het opnieuw versleutelen.
+# - Wie ontvanger is, staat in .mainframe/computers/vertrouwd.json, beveiligd met een "kring": een geheim dat
+#   alleen versleuteld rondgaat (kluis/<id>/kring.kluis). Een .pub die in git verschijnt krijgt dus niets: pas na
+#   een ja op een computer die al vertrouwd is (goedkeuren), met de herstelcode, of tijdens de overstap met de
+#   hoofdsleutel (die opent nu toch al alles). Bij intrekken komt er een nieuwe kring en een nieuwe herstelcode.
+# - De overstap voegt alleen toe: .env.versleuteld blijft met de hoofdsleutel bijgewerkt zolang die hier staat,
+#   zodat een computer op de oude versie gewoon blijft werken. De hoofdsleutel gaat pas weg met `afronden`, na
+#   bewijs en een expliciete ja.
+#
+# Wat dit niet tegenhoudt (eerlijk, staat ook in het ontwerp): de versleuteling bewijst niet wie een bestand
+# schreef. Wie in de GitHub-repo van het lid kan schrijven, kan een nieuwe computer bij zijn allereerste
+# goedkeuring een valse kring geven, en kan sowieso de scripts in de repo aanpassen. Trek bij een kwijte computer
+# dus ook de GitHub-toegang in.
+
+KLUIS = Path(".mainframe") / "kluis"
+COMPUTERS = Path(".mainframe") / "computers"
+VERTROUWD = COMPUTERS / "vertrouwd.json"
+DEZE_COMPUTER = Path(".mainframe") / "deze-computer.json"
+HERSTEL = "herstel"
+HOOFD = "hoofd"
+_ID = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+_PUB = re.compile(r"^0[23][0-9a-f]{64}$")
+
+
+def _computer_sleutel_pad() -> Path:
+    return CONFIG / "computer-sleutel"
+
+
+def _kringen_pad() -> Path:
+    return CONFIG / "kringen.json"
+
+
+def _onder(p: Path, map_: Path) -> bool:
+    try:
+        Path(os.path.abspath(p)).relative_to(Path(os.path.abspath(map_)))
+        return True
+    except ValueError:
+        return False
+
+
+def kluis_pad(wortel: Path, ontvanger: str, p: Path) -> Path:
+    """Waar de versie van `p` voor `ontvanger` staat. De naam begint met s- en eindigt op .kluis: geen enkel
+    programma (ook de oude versie van dit script niet) ziet hem als .env."""
+    from urllib.parse import quote
+    wortel = Path(os.path.abspath(wortel))
+    try:
+        rel = Path(os.path.abspath(p)).relative_to(wortel).as_posix()
+    except ValueError:
+        raise SleutelFout("dit sleutelbestand ligt buiten je Mainframe-map") from None
+    return wortel / KLUIS / ontvanger / ("s-" + quote(rel, safe="") + ".kluis")
+
+
+def _basis_van_kluis(v: Path) -> Path | None:
+    from urllib.parse import unquote
+    v = Path(os.path.abspath(v))
+    if not (v.name.startswith("s-") and v.name.endswith(".kluis")) or len(v.parents) < 4 \
+            or v.parents[1].name != "kluis" or v.parents[2].name != ".mainframe":
+        return None
+    rel = unquote(v.name[2:-len(".kluis")])
+    if not rel or ".." in Path(rel).parts or Path(rel).is_absolute():
+        return None
+    return v.parents[3] / rel
+
+
+def kluis_bestanden(wortel: Path, ontvanger: str) -> list[Path]:
+    d = Path(wortel) / KLUIS / ontvanger
+    try:
+        return sorted(q for q in d.iterdir() if _basis_van_kluis(q) is not None and q.is_file())
+    except OSError:
+        return []
+
+
+def _is_eigen_kluis(doel: Path) -> bool:
+    k = _KANAAL
+    return k is not None and _zelfde_pad(Path(doel).parent, Path(k["wortel"]) / KLUIS / k["id"]) \
+        and _basis_van_kluis(Path(doel)) is not None
+
+
+@contextlib.contextmanager
+def _in_kanaal(wortel: Path, id_: str, prive: str):
+    global _KANAAL
+    vorige = _KANAAL
+    _KANAAL = {"wortel": Path(os.path.abspath(wortel)), "id": id_, "prive": prive}
+    try:
+        yield
+    finally:
+        _KANAAL = vorige
+        _TUSSENSTAND.clear()
+
+
+@contextlib.contextmanager
+def _zonder_kanaal():
+    global _KANAAL
+    vorige = _KANAAL
+    _KANAAL = None
+    try:
+        yield
+    finally:
+        _KANAAL = vorige
+
+
+def computer_wortel(map_: Path) -> Path:
+    """De Mainframe-map boven deze map: de eerste met .mainframe (ook voor een klantmap eronder)."""
+    d = Path(os.path.abspath(map_))
+    for kandidaat in [d, *d.parents][:12]:
+        if (kandidaat / ".mainframe").is_dir():
+            return kandidaat
+    return d
+
+
+# ---- schijfcontrole (10 dec 2026): zonder versleutelde schijf geen eigen sleutelpaar ----
+
+SCHIJF_UITLEG = {
+    "darwin": ("Je schijf is niet versleuteld. Zet FileVault aan, dan kan niemand je sleutels van de schijf "
+               "halen als je laptop wegraakt.", "x-apple.systempreferences:com.apple.preference.security?FileVault"),
+    "windows": ("Je schijf is niet versleuteld. Zet BitLocker of Apparaatversleuteling aan, dan kan niemand je "
+                "sleutels van de schijf halen als je laptop wegraakt.", "ms-settings:deviceencryption"),
+    "linux": ("We konden niet zien of je schijf versleuteld is. Gebruik je Linux, kies dan bij de installatie "
+              "voor een versleutelde schijf (LUKS).", ""),
+}
+
+
+def schijf() -> dict:
+    """Staat de schijfversleuteling aan? stand: aan, uit of onbekend. Zonder beheerrechten. Alleen bij een zekere
+    "uit" blokkeert de rest; onbekend geeft een waarschuwing. MAINFRAME_SCHIJF zet de uitkomst voor tests."""
+    systeem = "windows" if is_windows() else ("darwin" if sys.platform == "darwin" else "linux")
+    stand = "onbekend"
+    eigen = os.environ.get("MAINFRAME_SCHIJF", "").strip().lower()
+    if eigen in ("aan", "uit", "onbekend"):
+        stand = eigen
+    else:
+        try:
+            if systeem == "darwin":
+                r = subprocess.run(["fdesetup", "status"], capture_output=True, text=True, timeout=15, **_geen_venster())
+                tekst = r.stdout.lower()
+                stand = "aan" if "filevault is on" in tekst else "uit" if "filevault is off" in tekst else "onbekend"
+            elif systeem == "windows":
+                # De shell geeft de BitLocker-stand van C: zonder beheerrechten (1 = aan, 2 = uit, 3 = bezig).
+                r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                                    "(New-Object -ComObject Shell.Application).NameSpace('C:')."
+                                    "Self.ExtendedProperty('System.Volume.BitLockerProtection')"],
+                                   capture_output=True, text=True, timeout=30, **_geen_venster())
+                w = r.stdout.strip()
+                stand = "aan" if w in ("1", "3", "5") else "uit" if w == "2" else "onbekend"
+                if stand == "onbekend":
+                    r = subprocess.run(["manage-bde", "-status", "C:"], capture_output=True, text=True,
+                                       timeout=30, **_geen_venster())
+                    t = r.stdout.lower()
+                    stand = "aan" if "protection on" in t or "beveiliging ingeschakeld" in t else \
+                        "uit" if "protection off" in t or "beveiliging uitgeschakeld" in t else "onbekend"
+            else:
+                r = subprocess.run(["lsblk", "-o", "TYPE"], capture_output=True, text=True, timeout=15, **_geen_venster())
+                # Een crypt-laag gezien = aan. Niet gezien bewijst geen "uit" (thuismap apart versleuteld,
+                # een virtuele machine): dan onbekend, dus waarschuwen en niet blokkeren.
+                stand = "aan" if r.returncode == 0 and "crypt" in r.stdout.split() else "onbekend"
+        except (OSError, subprocess.SubprocessError):
+            stand = "onbekend"
+    uitleg, link = SCHIJF_UITLEG[systeem]
+    return {"stand": stand, "systeem": systeem, "uitleg": "" if stand == "aan" else uitleg, "link": link}
+
+
+SCHIJF_UIT = ("Je schijf is niet versleuteld, dus krijgt deze computer nog geen eigen sleutel. Zet eerst de "
+              "schijfversleuteling aan (FileVault op een Mac, BitLocker op Windows). Er is niets veranderd.")
+
+
+def _eis_schijf() -> None:
+    if schijf()["stand"] == "uit":
+        raise SleutelFout(SCHIJF_UIT)
+
+
+# ---- deze computer ----
+
+def _git_exclude(wortel: Path, regel: str) -> None:
+    """Een regel in .git/info/exclude: bestanden die alleen bij deze computer horen gaan nooit online."""
+    info = Path(wortel) / ".git" / "info"
+    if not (Path(wortel) / ".git").is_dir():
+        return
+    try:
+        pad = info / "exclude"
+        tekst = pad.read_text(encoding="utf-8") if pad.exists() else ""
+        if regel not in tekst.splitlines():
+            info.mkdir(parents=True, exist_ok=True)
+            pad.write_text((tekst.rstrip("\n") + "\n" if tekst.strip() else "") + regel + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def deze_computer(wortel: Path, maak: bool = False) -> dict | None:
+    """{id, naam} van deze computer, uit .mainframe/deze-computer.json (zelfde bestand als de app). Met maak=True
+    wordt hij aangemaakt zoals de app het doet (en uit git gehouden)."""
+    pad = Path(wortel) / DEZE_COMPUTER
+    try:
+        d = json.loads(pad.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and isinstance(d.get("id"), str) and _ID.match(d["id"]) and d["id"] != HERSTEL \
+                and d["id"] != HOOFD:
+            # Dit bestand hoort nooit in git. Kwam hij toch mee van een andere computer (een map zonder de regel
+            # in .git/info/exclude), dan wint de eigen sleutel: die verhuist nooit mee.
+            _git_exclude(wortel, "/.mainframe/deze-computer.json")
+            eigen = _id_van_eigen_sleutel(wortel)
+            if eigen and eigen[0] != d["id"]:
+                d.update(id=eigen[0], naam=eigen[1] or d.get("naam"))
+                try:
+                    tmp = pad.with_name(pad.name + f".{os.getpid()}.tmp")
+                    tmp.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+                    os.replace(tmp, pad)
+                except OSError:
+                    pass
+            return {"id": d["id"], "naam": str(d.get("naam") or platform.node() or "computer")[:60]}
+    except (OSError, ValueError):
+        pass
+    if not maak:
+        return None
+    d = {"versie": 1, "id": secrets.token_hex(6), "naam": (platform.node() or "computer")[:60],
+         "tweeComputers": False, "sinds": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    _git_exclude(wortel, "/.mainframe/deze-computer.json")
+    pad.parent.mkdir(parents=True, exist_ok=True)
+    tmp = pad.with_name(pad.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, pad)
+    return {"id": d["id"], "naam": d["naam"]}
+
+
+def _id_van_eigen_sleutel(wortel: Path) -> tuple[str, str] | None:
+    """(id, naam) van de computer waarvan de openbare sleutel bij de eigen privesleutel hoort, of None. Een
+    ingetrokken computer telt niet. Zonder eigen sleutel: None, zonder dotenvx aan te roepen."""
+    prive = eigen_sleutel()
+    map_ = Path(wortel) / COMPUTERS
+    if not prive or not map_.is_dir():
+        return None
+    try:
+        pub = _publiek(prive)
+    except (SleutelFout, OSError):
+        return None
+    for f in sorted(map_.glob("*.pub")):
+        id_ = f.name[:-4]
+        if not _ID.match(id_) or id_ in (HERSTEL, HOOFD) or (map_ / f"{id_}.ingetrokken").exists():
+            continue
+        try:
+            w = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(w, dict) and w.get("pub") == pub:
+            return id_, str(w.get("naam") or "")[:60]
+    return None
+
+
+def eigen_sleutel() -> str | None:
+    try:
+        for regel in _computer_sleutel_pad().read_text(encoding="utf-8").splitlines():
+            regel = regel.strip()
+            if SLEUTELVORM.match(regel):
+                return regel
+    except OSError:
+        return None
+    return None
+
+
+_PUBLIEK: dict[str, str] = {}
+
+
+def _publiek(prive: str) -> str:
+    """De openbare sleutel bij een privesleutel. Een keer per proces per sleutel: dotenvx starten kost tijd."""
+    if prive in _PUBLIEK:
+        return _PUBLIEK[prive]
+    pub = _dotenvx(["primitives", "derive", prive], vlaggen=False).strip().strip('"')
+    if not _PUB.match(pub):
+        raise SleutelFout("dotenvx gaf geen geldige openbare sleutel terug")
+    _PUBLIEK[prive] = pub
+    return pub
+
+
+def code_van(pub: str) -> str:
+    """De korte code die je op beide computers ziet bij het goedkeuren: zo keur je de goede computer goed."""
+    h = hashlib.sha256(pub.encode()).hexdigest()[:8].upper()
+    return f"{h[:4]}-{h[4:]}"
+
+
+def _maak_eigen_sleutel(schijf_eis: bool = True) -> str:
+    """Een nieuw sleutelpaar voor deze computer. Bestaat er al een, dan blijft die."""
+    if schijf_eis:
+        _eis_schijf()
+    bestaand = eigen_sleutel()
+    if bestaand:
+        return bestaand
+    prive = secrets.token_hex(32)
+    _publiek(prive)
+    CONFIG.mkdir(parents=True, exist_ok=True)
+    _alleen_ik(CONFIG)
+    _schrijf_veilig(_computer_sleutel_pad(), (prive + "\n").encode())
+    return prive
+
+
+def _pub_pad(wortel: Path, id_: str) -> Path:
+    return Path(wortel) / COMPUTERS / f"{id_}.pub"
+
+
+def _lees_pub(wortel: Path, id_: str) -> dict | None:
+    try:
+        d = json.loads(_pub_pad(wortel, id_).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or d.get("id") != id_ or not isinstance(d.get("pub"), str) or not _PUB.match(d["pub"]):
+        return None
+    return d
+
+
+def _schrijf_json(pad: Path, d: dict) -> None:
+    pad.parent.mkdir(parents=True, exist_ok=True)
+    tmp = pad.with_name(pad.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(d, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, pad)
+
+
+def _bewijs_hoofd(hoofd: str, tekst: str) -> str:
+    return hmac.new(hoofd.encode(), ("mainframe|" + tekst).encode(), hashlib.sha256).hexdigest()
+
+
+def _publiceer_pub(wortel: Path, dc: dict, prive: str, gezien: bool = False) -> dict:
+    """Zet .mainframe/computers/<id>.pub neer (of werkt hem bij). Met de hoofdsleutel op deze computer komt er
+    een bewijs bij: daarmee laat de overstap deze computer zonder klik toe."""
+    pub = _publiek(prive)
+    vorig = _lees_pub(wortel, dc["id"]) or {}
+    d = {"versie": 1, "id": dc["id"], "naam": dc["naam"], "pub": pub, "code": code_van(pub),
+         "sinds": vorig.get("sinds") if vorig.get("pub") == pub else time.strftime("%Y-%m-%d"),
+         "gezien": time.strftime("%Y-%m-%d") if gezien else vorig.get("gezien") or time.strftime("%Y-%m-%d")}
+    soort = dc.get("soort") or vorig.get("soort")
+    if soort == "server":
+        d["soort"] = "server"
+    hoofd = _hoofdsleutel_bestand()
+    if hoofd:
+        d["bewijs"] = _bewijs_hoofd(hoofd, f"lid|{dc['id']}|{pub}")
+    if {k: vorig.get(k) for k in d} != d:
+        _schrijf_json(_pub_pad(wortel, dc["id"]), d)
+    return d
+
+
+# ---- de kring en de lijst van vertrouwde computers ----
+
+def _lees_kringen() -> dict:
+    try:
+        d = json.loads(_kringen_pad().read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def kring(wortel: Path) -> str | None:
+    w = _lees_kringen().get(str(Path(os.path.abspath(wortel))))
+    return w if isinstance(w, str) and SLEUTELVORM.match(w) else None
+
+
+def _zet_kring(wortel: Path, waarde: str | None) -> None:
+    d = _lees_kringen()
+    sleutel = str(Path(os.path.abspath(wortel)))
+    if waarde is None:
+        d.pop(sleutel, None)
+    else:
+        d[sleutel] = waarde
+    CONFIG.mkdir(parents=True, exist_ok=True)
+    _schrijf_veilig(_kringen_pad(), json.dumps(d).encode())
+
+
+def _mac(k: str, d: dict) -> str:
+    inhoud = json.dumps({n: w for n, w in d.items() if n != "mac"}, sort_keys=True, separators=(",", ":"))
+    return hmac.new(bytes.fromhex(k), inhoud.encode(), hashlib.sha256).hexdigest()
+
+
+def _lees_vertrouwd_ruw(wortel: Path) -> dict | None:
+    try:
+        d = json.loads((Path(wortel) / VERTROUWD).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get("computers"), dict):
+        return None
+    return d
+
+
+def _schrijf_vertrouwd(wortel: Path, d: dict, k: str) -> None:
+    d = dict(d, versie=1)
+    d["mac"] = _mac(k, d)
+    _schrijf_json(Path(wortel) / VERTROUWD, d)
+
+
+def _kring_bestand(wortel: Path, ontvanger: str) -> Path:
+    return Path(wortel) / KLUIS / ontvanger / "kring.kluis"
+
+
+def _lees_kring_bestand(wortel: Path, ontvanger: str, prive: str) -> tuple[str, str] | None:
+    """(kring, bewijs) uit het kringbestand voor deze ontvanger, of None."""
+    pad = _kring_bestand(wortel, ontvanger)
+    if not pad.is_file():
+        return None
+    try:
+        with _zonder_kanaal():
+            w = _ontsleutel(pad, prive)
+    except SleutelFout:
+        return None
+    k, b = w.get("MAINFRAME_KRING"), w.get("MAINFRAME_BEWIJS")
+    if isinstance(k, str) and SLEUTELVORM.match(k) and isinstance(b, str):
+        return k, b
+    return None
+
+
+def vertrouwd(wortel: Path) -> dict | None:
+    """De lijst vertrouwde computers, alleen als hij klopt met de kring van deze computer. Is de kring intussen
+    vernieuwd (na intrekken), dan neemt deze computer de nieuwe over als die met de oude is bewezen."""
+    d = _lees_vertrouwd_ruw(wortel)
+    k = kring(wortel)
+    if d is None or k is None:
+        return None
+    if hmac.compare_digest(str(d.get("mac", "")), _mac(k, d)):
+        return d
+    dc, prive = deze_computer(wortel), eigen_sleutel()
+    if dc and prive:
+        nieuw = _lees_kring_bestand(wortel, dc["id"], prive)
+        if nieuw and nieuw[0] != k and hmac.compare_digest(nieuw[1], "oud:" + _bewijs_hoofd(k, "kring|" + nieuw[0])) \
+                and hmac.compare_digest(str(d.get("mac", "")), _mac(nieuw[0], d)):
+            _zet_kring(wortel, nieuw[0])
+            return d
+    return None
+
+
+def _is_ingetrokken(d: dict, id_: str, pub: str | None = None) -> bool:
+    for x in d.get("ingetrokken") or []:
+        if isinstance(x, dict) and (x.get("id") == id_ or (pub and x.get("pub") == pub)):
+            return True
+    return False
+
+
+def _ontvangers(d: dict, zelf: str | None) -> dict[str, str]:
+    """id -> openbare sleutel van iedereen die sleutels krijgt (zonder deze computer), plus de herstelcode."""
+    uit = {}
+    for id_, w in (d.get("computers") or {}).items():
+        pub = w.get("pub") if isinstance(w, dict) else None
+        if id_ != zelf and isinstance(pub, str) and _PUB.match(pub) and _ID.match(id_) \
+                and not _is_ingetrokken(d, id_, pub):
+            uit[id_] = pub
+    h = d.get("herstel")
+    if isinstance(h, str) and _PUB.match(h):
+        uit[HERSTEL] = h
+    return uit
+
+
+# ---- sleutels die bewust niet op elke computer staan (10 dec 2026, ronde 3) ----
+# De Hostinger-code gaat nooit naar een server: daarmee kun je de server wissen of bijkopen. Per computer kan het
+# lid er namen bij zetten (`niet-hier`). Die namen staan bij elke ontvanger in een eigen laag (b-...kluis) die
+# alleen computers zonder uitsluitingen schrijven.
+NOOIT_NAAR_SERVER = frozenset({"HOSTINGER_API_TOKEN", "HOSTINGER_API_KEY"})
+LAAG_BEGIN = "b-"
+
+
+def _laag_van(doel: Path) -> Path | None:
+    """De laag naast een kluisbestand (s-x.kluis -> b-x.kluis), of None als dit geen kluisbestand is."""
+    if not (doel.name.startswith("s-") and doel.name.endswith(".kluis")) or len(doel.parents) < 4 \
+            or doel.parents[1].name != "kluis" or doel.parents[2].name != ".mainframe":
+        return None
+    return doel.with_name(LAAG_BEGIN + doel.name[2:])
+
+
+def _namen(lijst) -> set[str]:
+    return {n for n in (lijst if isinstance(lijst, list) else []) if isinstance(n, str) and _ENV_NAAM.match(n)}
+
+
+def is_server(d: dict | None, id_: str, wortel: Path | None = None) -> bool:
+    """Een server: zo goedgekeurd, of zo aangemeld door de installatie op de server zelf."""
+    w = ((d or {}).get("computers") or {}).get(id_)
+    if isinstance(w, dict) and w.get("soort") == "server":
+        return True
+    if wortel is not None and _ID.match(id_ or ""):
+        return (_lees_pub(wortel, id_) or {}).get("soort") == "server"
+    return False
+
+
+def niet_voor(d: dict | None, id_: str, wortel: Path | None = None) -> frozenset[str]:
+    """De namen die deze computer bewust niet krijgt. De herstelcode krijgt alles."""
+    if not id_ or id_.startswith(HERSTEL) or id_ == HOOFD:
+        return frozenset()
+    w = ((d or {}).get("computers") or {}).get(id_)
+    uit = _namen(w.get("niet")) if isinstance(w, dict) else set()
+    if is_server(d, id_, wortel):
+        uit |= NOOIT_NAAR_SERVER
+    return frozenset(uit)
+
+
+def beperkte_namen(d: dict | None) -> frozenset[str]:
+    """Alle namen die ergens bewust niet staan: die gaan in de laag, bij elke computer."""
+    uit = set(NOOIT_NAAR_SERVER)
+    for w in ((d or {}).get("computers") or {}).values():
+        if isinstance(w, dict):
+            uit |= _namen(w.get("niet"))
+    return frozenset(uit)
+
+
+def _ik_beperkt(wortel: Path, d: dict | None) -> bool:
+    dc = deze_computer(wortel)
+    return bool(dc and niet_voor(d, dc["id"], wortel))
+
+
+def _schrijf_kring_voor(wortel: Path, ontvanger: str, pub: str, k: str, bewijs: str) -> None:
+    _schrijf_voor(_kring_bestand(wortel, ontvanger), {"MAINFRAME_KRING": k, "MAINFRAME_BEWIJS": bewijs}, pub)
+
+
+def actief(wortel: Path) -> tuple[str, str] | None:
+    """(id, privesleutel) als deze computer in het eigen kanaal werkt: hij heeft een eigen sleutel, de kring,
+    en staat met precies zijn eigen openbare sleutel in de vertrouwde lijst."""
+    dc, prive = deze_computer(wortel), eigen_sleutel()
+    if not dc or not prive:
+        return None
+    d = vertrouwd(wortel)
+    if d is None:
+        return None
+    w = (d.get("computers") or {}).get(dc["id"])
+    try:
+        if not isinstance(w, dict) or w.get("pub") != _publiek(prive) or _is_ingetrokken(d, dc["id"], w.get("pub")):
+            return None
+    except SleutelFout:
+        return None
+    return dc["id"], prive
+
+
+def _eigen_kanaal(map_: Path, p: Path):
+    """Het eigen kanaal voor dit sleutelbestand, of None. Alleen als het bestand van deze computer er al is, of
+    als er geen gedeelde versie is die nog moet worden overgenomen (dan zou een nieuw bestand iets missen)."""
+    wortel = computer_wortel(map_)
+    if not (wortel / VERTROUWD).is_file():
+        return None
+    if _hoofdsleutel_bestand():
+        # Tijdens de overstap blijft alles precies zoals voor 10 dec 2026 (de gedeelde versie is de bron);
+        # bijwerken houdt het eigen bestand gelijk. Pas na afronden werkt deze computer alleen nog zo.
+        return None
+    a = actief(wortel)
+    if a is None:
+        return None
+    try:
+        eigen = kluis_pad(wortel, a[0], p)
+    except SleutelFout:
+        return None
+    oud = p.with_name(p.name + ACHTERVOEGSEL)
+    if not (eigen.exists() or p.is_file() or not oud.exists()):
+        return None
+    return _in_kanaal(wortel, a[0], a[1])
+
+
+# ---- schrijven voor een andere ontvanger ----
+
+_INHOUD = "# mainframe-inhoud: "
+
+
+def _inhoud_regel(doel: Path, waarden: dict[str, str], pub: str) -> str | None:
+    """Een regel met een vingerafdruk van de inhoud, ondertekend met de kring (alleen je eigen computers kennen
+    die; zonder de kring zegt hij niets over de waarden). Zo ziet elke vertrouwde computer of dit bestand al
+    precies deze namen en waarden heeft, zonder het te openen. None buiten de kluis of zonder kring."""
+    try:
+        wortel = doel.parent.parent.parent.parent
+        if doel.parent.parent.name != "kluis" or doel.parent.parent.parent.name != ".mainframe":
+            return None
+        k = kring(wortel)
+    except (OSError, IndexError):
+        return None
+    if not k:
+        return None
+    canon = json.dumps(sorted((n, w) for n, w in waarden.items() if n != "DOTENV_PUBLIC_KEY"))
+    return _INHOUD + hmac.new(k.encode(), ("inhoud|" + pub + "|" + canon).encode(), hashlib.sha256).hexdigest()
+
+
+def _al_zo(doel: Path, regel: str | None) -> bool:
+    if not regel or not doel.is_file():
+        return False
+    try:
+        return regel in doel.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def _schrijf_voor(doel: Path, waarden: dict[str, str], pub: str) -> None:
+    """Versleutelt voor een ontvanger. Is `doel` een kluisbestand, dan gaan de sleutels die niet op elke computer
+    staan in een eigen laag ernaast, zonder de namen die deze ontvanger bewust niet krijgt. Die laag schrijft
+    alleen een computer zonder uitsluitingen: een server (die de Hostinger-code niet heeft) kan hem dus nooit
+    leeghalen bij een andere computer."""
+    laag_pad = _laag_van(Path(doel))
+    if laag_pad is None:
+        _schrijf_een(doel, waarden, pub)
+        return
+    wortel = Path(doel).parents[3]
+    d = vertrouwd(wortel) if (wortel / VERTROUWD).is_file() else None
+    apart = beperkte_namen(d)
+    _schrijf_een(doel, {n: w for n, w in waarden.items() if n not in apart}, pub)
+    if _ik_beperkt(wortel, d):
+        return
+    niet = niet_voor(d, Path(doel).parent.name, wortel)
+    laag = {n: w for n, w in waarden.items() if n in apart and n not in niet}
+    if laag or laag_pad.exists():
+        _schrijf_een(laag_pad, laag, pub)
+
+
+def _schrijf_laag(doel: Path, laag: dict[str, str] | None, pub: str) -> None:
+    """De laag van het eigen bestand (None: niet aanraken)."""
+    pad = _laag_van(Path(doel))
+    if pad is not None and laag is not None and (laag or pad.exists()):
+        _schrijf_een(pad, laag, pub)
+
+
+def _schrijf_een(doel: Path, waarden: dict[str, str], pub: str) -> None:
+    """Versleutelt voor een ontvanger met alleen zijn openbare sleutel (gemeten met dotenvx 2.33.0: er ontstaat
+    geen privesleutel). Dit bestand kan hier niet worden teruggelezen; daarom controleren we wat wel kan: de
+    openbare sleutel in de kop is precies die uit de vertrouwde lijst, de namen kloppen en elke waarde is
+    versleuteld. De regels zelf zijn dezelfde als in het eigen bestand, dat wel bewezen terugleest."""
+    if not _PUB.match(pub):
+        raise SleutelFout("geen geldige openbare sleutel voor deze ontvanger; er is niets veranderd")
+    waarden = {n: w for n, w in waarden.items() if n != "DOTENV_PUBLIC_KEY"}
+    sleutel = hashlib.sha256((pub + "\0" + json.dumps(sorted(
+        (n, hashlib.sha256(w.encode()).hexdigest()) for n, w in waarden.items()))).encode()).hexdigest()
+    memo = _lees_staat().get("verspreid")
+    memo = memo if isinstance(memo, dict) else {}
+    vorige = memo.get(str(doel))
+    if isinstance(vorige, list) and len(vorige) == 2 and vorige[0] == sleutel and doel.is_file() \
+            and _bestand_vinger(doel) == vorige[1]:
+        return                                   # al precies zo geschreven: geen nieuwe versie (geen botsing in git)
+    inhoud_regel = _inhoud_regel(doel, waarden, pub)
+    if _al_zo(doel, inhoud_regel) and parse(doel.read_text(encoding="utf-8")).get("DOTENV_PUBLIC_KEY") == pub:
+        return                                   # een andere computer schreef al precies dit
+    regels = [VORM_REGEL] + ([inhoud_regel] if inhoud_regel else []) + [f'DOTENV_PUBLIC_KEY="{pub}"']
+    regels += [_regel_voor_dotenvx(naam, waarde) for naam, waarde in waarden.items()]
+    with tempfile.TemporaryDirectory(prefix="mainframe-sleutels-") as werk:
+        _alleen_ik(Path(werk))
+        tmp = Path(werk) / ".env"
+        tmp.write_text("\n".join(regels) + "\n", encoding="utf-8")
+        _dotenvx(["encrypt", "-f", str(tmp), "-fk", str(Path(werk) / ".env.keys")])
+        if (Path(werk) / ".env.keys").exists():
+            raise SleutelFout("dotenvx maakte een eigen sleutel aan; er is niets veranderd")
+        inhoud = tmp.read_text(encoding="utf-8")
+    gelezen = parse(inhoud)
+    kop = gelezen.pop("DOTENV_PUBLIC_KEY", None)
+    if kop != pub or set(gelezen) != set(waarden) or \
+            any(not str(w).startswith("encrypted:") for w in gelezen.values()):
+        raise SleutelFout("de versie voor een andere computer ziet er niet uit zoals verwacht; er is niets veranderd")
+    _schrijf_veilig(doel, inhoud.encode("utf-8"))
+    memo[str(doel)] = [sleutel, _bestand_vinger(doel)]
+    _zet_staat(verspreid=memo)
+
+
+def _verspreid(p: Path, waarden: dict[str, str]) -> None:
+    """Na elke wijziging van het eigen bestand: dezelfde namen en waarden voor elke vertrouwde ontvanger, en
+    (zolang de hoofdsleutel hier staat) de gedeelde .env.versleuteld voor computers op de oude versie."""
+    k = _KANAAL
+    if k is None:
+        return
+    d = vertrouwd(k["wortel"])
+    if d is not None:
+        for id_, pub in _ontvangers(d, k["id"]).items():
+            _schrijf_voor(kluis_pad(k["wortel"], id_, p), waarden, pub)
+    hoofd = _hoofdsleutel_bestand()
+    if hoofd:
+        oud = p.with_name(p.name + ACHTERVOEGSEL)
+        with _zonder_kanaal():
+            if oud.exists():
+                # Alleen als deze computer de gedeelde versie als laatste zag: veranderde een andere computer hem
+                # intussen (of botst er iets), dan voegt de gewone ronde eerst samen. Nooit eroverheen schrijven.
+                basis = _gelijk_basis(oud)
+                if not basis or basis.get("versleuteld") != _bestand_vinger(oud):
+                    return
+                try:
+                    huidig = _ontsleutel(oud, hoofd)
+                except SleutelFout:
+                    return
+            else:
+                huidig = None
+            if huidig != waarden or VORM_REGEL not in (oud.read_text(encoding="utf-8") if oud.exists() else ""):
+                _schrijf_versleuteld(oud, waarden, hoofd)
+            _onthoud(oud, waarden, hoofd)
+
+
+def _alle_basissen(wortel: Path, id_: str, prive: str) -> dict[Path, dict[str, str]]:
+    """Elk sleutelbestand met zijn namen en waarden, uit de bestanden van deze computer."""
+    uit = {}
+    with _zonder_kanaal():
+        for v in kluis_bestanden(wortel, id_):
+            uit[_basis(v)] = _ontsleutel(v, prive)
+    return uit
+
+
+def _schrijf_alles_voor(wortel: Path, id_: str, prive: str, ontvanger: str, pub: str) -> int:
+    n = 0
+    for p, waarden in _alle_basissen(wortel, id_, prive).items():
+        _schrijf_voor(kluis_pad(wortel, ontvanger, p), waarden, pub)
+        n += 1
+    return n
+
+
+# ---- overstap: van een gedeelde hoofdsleutel naar een eigen sleutel ----
+
+def _drieweg(lokaal: dict[str, str], elders: dict[str, str], was: dict[str, str] | None, prive: str,
+             hier_nieuwer: bool) -> tuple[dict[str, str], list[str]]:
+    """Dezelfde samenvoegregel als samenvoegen(): (nieuw, botsing)."""
+    nieuw = dict(lokaal)
+    botsing = []
+    for naam in list(lokaal) + [n for n in elders if n not in lokaal]:
+        hier, daar = lokaal.get(naam), elders.get(naam)
+        if hier == daar:
+            continue
+        if was is None:
+            if hier is None:
+                nieuw[naam] = daar
+            elif daar is not None and not hier_nieuwer:
+                nieuw[naam] = daar
+            continue
+        oud = was.get(naam)
+        hier_anders = (None if hier is None else _vinger(prive, naam, hier)) != oud
+        daar_anders = (None if daar is None else _vinger(prive, naam, daar)) != oud
+        if daar_anders and not hier_anders:
+            if daar is None:
+                nieuw.pop(naam, None)
+            else:
+                nieuw[naam] = daar
+        elif hier_anders and daar_anders:
+            botsing.append(naam)
+    return nieuw, botsing
+
+
+def _kanalen_gelijk(wortel: Path, id_: str, prive: str) -> dict[str, str]:
+    """Voor sleutelbestanden zonder leesbare versie (alleen versleuteld): houdt het eigen bestand en de gedeelde
+    .env.versleuteld gelijk zolang de hoofdsleutel hier staat. Zo krijgt een computer op de oude versie wat hier
+    veranderde, en andersom. Met een leesbare .env doet _loop dat al (die is dan de spil)."""
+    hoofd = _hoofdsleutel_bestand()
+    uit: dict[str, str] = {}
+    if not hoofd:
+        return uit
+    with _zonder_kanaal():
+        gedeeld = versleutelde(wortel)
+    for oud in gedeeld:
+        p = oud.with_name(oud.name[:-len(ACHTERVOEGSEL)])
+        leesbaar = p.exists() or p.is_symlink()
+        if leesbaar and kluis_pad(wortel, id_, p).exists():
+            continue            # met een leesbare .env houdt _loop het eigen bestand bij
+        naam = _rel(p, wortel)
+        try:
+            with _slot(p):
+                eigen = kluis_pad(wortel, id_, p)
+                with _zonder_kanaal():
+                    daar = _ontsleutel(oud, hoofd)
+                    basis_oud = _gelijk_basis(oud)
+                oud_anders = not basis_oud or basis_oud.get("versleuteld") != _bestand_vinger(oud)
+                if not eigen.exists():
+                    # Het eigen bestand begint altijd met de hele gedeelde versie, ook als er een leesbare .env
+                    # staat: die kan half zijn (een programma zette net een nieuwe neer).
+                    with _zonder_kanaal():
+                        _onthoud(oud, daar, hoofd)
+                    with _in_kanaal(wortel, id_, prive):
+                        _schrijf_versleuteld(eigen, daar, prive)
+                        _onthoud(eigen, daar, prive)
+                    uit[naam] = "overgenomen in het bestand van deze computer"
+                    continue
+                if leesbaar:
+                    continue
+                hier = _ontsleutel(eigen, prive)
+                basis = _gelijk_basis(eigen)
+                eigen_anders = not basis or basis.get("versleuteld") != _bestand_vinger(eigen)
+                if hier == daar:
+                    with _zonder_kanaal():
+                        _onthoud(oud, daar, hoofd)
+                    _onthoud(eigen, hier, prive)
+                    continue
+                if oud_anders and not eigen_anders:
+                    nieuw, botsing = daar, []
+                elif eigen_anders and not oud_anders:
+                    nieuw, botsing = hier, []
+                else:
+                    nieuw, botsing = _drieweg(hier, daar, basis.get("sleutels") if basis else None, prive,
+                                              eigen.stat().st_mtime >= oud.stat().st_mtime)
+                if botsing:
+                    uit[naam] = (f"niet gedaan: {', '.join(botsing)} is op een andere computer anders dan hier; "
+                                 "er is niets veranderd")
+                    continue
+                with _zonder_kanaal():
+                    _onthoud(oud, daar, hoofd)
+                with _in_kanaal(wortel, id_, prive):
+                    if nieuw != hier:
+                        _schrijf_versleuteld(eigen, nieuw, prive)     # verspreidt ook, en zet de gedeelde gelijk
+                    else:
+                        _verspreid(p, nieuw)
+                    _onthoud(eigen, nieuw, prive)
+                if nieuw != hier:
+                    uit[naam] = "bijgewerkt van een andere computer"
+        except (SleutelFout, OSError, UnicodeDecodeError) as fout:
+            uit[naam] = f"niet gedaan: {_kort(fout)}"
+    return uit
+
+
+def _neem_kring(wortel: Path, id_: str, prive: str, herstel_prive: str | None = None) -> str | None:
+    """Zoekt een kring voor deze computer die hij kan vertrouwen, en bewaart hem. Volgorde: de kring die al hier
+    staat; tijdens de overstap die van de hoofdsleutel; met de herstelcode die van de herstelcode; anders (een
+    nieuwe computer die op goedkeuring wacht) het kringbestand dat de goedkeurende computer voor hem schreef."""
+    k = kring(wortel)
+    if k:
+        return k
+    hoofd = _hoofdsleutel_bestand()
+    if hoofd:
+        r = _lees_kring_bestand(wortel, HOOFD, hoofd)
+        if r and hmac.compare_digest(r[1], "hoofd:" + _bewijs_hoofd(hoofd, "kring|" + r[0])):
+            _zet_kring(wortel, r[0])
+            return r[0]
+    if herstel_prive:
+        r = _lees_kring_bestand(wortel, HERSTEL, herstel_prive)
+        if r and hmac.compare_digest(r[1], "herstel:" + _bewijs_hoofd(_herstel_mac(herstel_prive), "kring|" + r[0])):
+            _zet_kring(wortel, r[0])
+            return r[0]
+    r = _lees_kring_bestand(wortel, id_, prive)
+    if r:
+        # Eerste kennismaking: dit bestand kan alleen deze computer openen, maar wie het schreef bewijst het
+        # niet. Het moet wel kloppen met de vertrouwde lijst, waar deze computer met zijn eigen sleutel in staat.
+        d = _lees_vertrouwd_ruw(wortel)
+        if d and hmac.compare_digest(str(d.get("mac", "")), _mac(r[0], d)):
+            _zet_kring(wortel, r[0])
+            return r[0]
+    return None
+
+
+def _herstel_mac(herstel_prive: str) -> str:
+    return hashlib.sha256(("mainframe-herstel|" + herstel_prive).encode()).hexdigest()
+
+
+def ronde(map_: Path) -> dict:
+    """Een ronde (bij bijwerken, dus bij de sessiestart en elke twee minuten via de app):
+
+    1. Schijf niet versleuteld: niets nieuws (alleen melden).
+    2. Hoofdsleutel hier en nog geen eigen sleutel: de overstap. Eigen sleutelpaar, openbare sleutel in git.
+    3. De kring en de vertrouwde lijst ophalen of (eerste computer van de overstap) aanmaken; tijdens de
+       overstap laat deze computer zichzelf toe met de hoofdsleutel.
+    4. Het eigen bestand aanvullen uit de gedeelde versie waar nodig.
+    Geeft een kort verslag zonder waarden."""
+    if not EIGEN_SLEUTEL_PER_COMPUTER and (_hoofdsleutel_bestand() or not eigen_sleutel()):
+        # Uit (b118): geen overstap, geen kring, en ook geen schijfcontrole bij elke ronde, precies zoals b117.
+        # Alleen een computer die al zonder hoofdsleutel met zijn eigen sleutel werkt, gaat hieronder door: anders
+        # kan hij zijn sleutels niet meer bijwerken.
+        return {"stand": "geen", "uit": True}
+    wortel = computer_wortel(map_)
+    uit: dict = {"schijf": schijf()["stand"]}
+    hoofd = _hoofdsleutel_bestand()
+    prive = eigen_sleutel()
+    if not prive:
+        if not hoofd or uit["schijf"] == "uit" or not vergrendelen_aan(wortel):
+            uit["stand"] = "geen"
+            return uit
+        prive = _maak_eigen_sleutel()
+        uit["overstap"] = "eigen sleutel gemaakt"
+    if ben_ingetrokken(wortel):
+        uit["stand"] = "ingetrokken"
+        return uit
+    dc = deze_computer(wortel, maak=True)
+    pubinfo = _publiceer_pub(wortel, dc, prive, gezien=True)
+    pub = pubinfo["pub"]
+    k = _neem_kring(wortel, dc["id"], prive)
+    d = vertrouwd(wortel) if k else None
+    if k is None and hoofd and _lees_vertrouwd_ruw(wortel) is None:
+        # De eerste computer van dit lid op de nieuwe versie: een nieuwe kring, alleen deze computer vertrouwd.
+        k = secrets.token_hex(32)
+        _zet_kring(wortel, k)
+        d = {"computers": {}, "herstel": None, "hoofd": True, "ingetrokken": []}
+        _schrijf_kring_voor(wortel, HOOFD, _publiek(hoofd), k, "hoofd:" + _bewijs_hoofd(hoofd, "kring|" + k))
+    if d is None and k is not None:
+        d = vertrouwd(wortel)
+    if d is None:
+        uit["stand"] = "wacht"
+        uit["code"] = code_van(pub)
+        return uit
+    zelf = (d.get("computers") or {}).get(dc["id"])
+    if _is_ingetrokken(d, dc["id"], pub):
+        uit["stand"] = "ingetrokken"
+        return uit
+    if not (isinstance(zelf, dict) and zelf.get("pub") == pub):
+        if hoofd and d.get("hoofd") is True and pubinfo.get("bewijs"):
+            d.setdefault("computers", {})[dc["id"]] = {"pub": pub, "naam": dc["naam"], "door": "hoofdsleutel"}
+            _schrijf_vertrouwd(wortel, d, k)
+            _schrijf_kring_voor(wortel, dc["id"], pub, k, "hoofd:" + _bewijs_hoofd(hoofd, "kring|" + k))
+            uit["overstap"] = "deze computer staat nu in de lijst van je computers"
+        else:
+            uit["stand"] = "wacht"
+            uit["code"] = code_van(pub)
+            return uit
+    uit["stand"] = "actief"
+    uit["bestanden"] = _kanalen_gelijk(wortel, dc["id"], prive)
+    return uit
+
+
+def _wachtend(wortel: Path, d: dict | None, zelf: str | None) -> list[dict]:
+    """Computers met een openbare sleutel in git die (nog) niet vertrouwd zijn."""
+    uit = []
+    try:
+        namen = sorted(q.name for q in (Path(wortel) / COMPUTERS).iterdir() if q.name.endswith(".pub"))
+    except OSError:
+        return uit
+    vast = (d or {}).get("computers") or {}
+    for naam in namen:
+        id_ = naam[:-4]
+        info = _lees_pub(wortel, id_)
+        if not info or id_ == zelf:
+            continue
+        if d is not None and _is_ingetrokken(d, id_, info["pub"]):
+            continue
+        if isinstance(vast.get(id_), dict) and vast[id_].get("pub") == info["pub"]:
+            continue
+        uit.append({"id": id_, "naam": str(info.get("naam") or id_)[:60], "code": code_van(info["pub"]),
+                    "sinds": info.get("sinds"), "gezien": info.get("gezien")})
+    return uit
+
+
+def computers(map_: Path) -> dict:
+    """Voor het scherm Sleutels: deze computer, de vertrouwde computers (naam, laatst gezien), wie wacht op een ja,
+    de herstelcode en de overstap. Zonder sleutels of waarden."""
+    if not EIGEN_SLEUTEL_PER_COMPUTER:
+        # De app ziet een fout en laat Je computers weg, net als bij een script van voor 10 dec.
+        return {"ok": False, "later": True, "fout": KOMT_LATER}
+    wortel = computer_wortel(map_)
+    dc = deze_computer(wortel)
+    prive = eigen_sleutel()
+    d = vertrouwd(wortel)
+    a = actief(wortel)
+    zelf = dc["id"] if dc else None
+    pub = None
+    if prive:
+        try:
+            pub = _publiek(prive)
+        except SleutelFout:
+            pub = None
+    stand = "actief" if a else ("wacht" if prive and dc and _lees_pub(wortel, dc["id"]) else "geen")
+    if not a and ben_ingetrokken(wortel):
+        stand = "ingetrokken"
+    lijst = []
+    for id_, w in sorted(((d or {}).get("computers") or {}).items()):
+        if not isinstance(w, dict) or _is_ingetrokken(d, id_, w.get("pub")):
+            continue
+        info = _lees_pub(wortel, id_) or {}
+        lijst.append({"id": id_, "naam": str(info.get("naam") or w.get("naam") or id_)[:60],
+                      "code": code_van(w["pub"]) if isinstance(w.get("pub"), str) else "",
+                      "sinds": info.get("sinds"), "gezien": info.get("gezien"), "deze": id_ == zelf})
+    kaartjes = []
+    try:
+        kaartjes = sorted(q.name[:-5] for q in (wortel / COMPUTERS).iterdir()
+                          if q.name.endswith(".json") and q.name != "vertrouwd.json")
+    except OSError:
+        pass
+    vast = {x["id"] for x in lijst}
+    nog_oud = [i for i in kaartjes if i not in vast and _ID.match(i)]
+    hoofd = _hoofdsleutel_bestand()
+    staat = _lees_staat()
+    herstel = {"bestaat": bool(d and isinstance(d.get("herstel"), str)),
+               "bewaard": bool(staat.get("herstel_bewaard")) and bool(d and isinstance(d.get("herstel"), str))}
+    return {"deze": {"id": zelf, "naam": dc["naam"] if dc else platform.node()[:60],
+                     "code": code_van(pub) if pub else None, "stand": stand},
+            "computers": lijst if a else [], "wachtend": _wachtend(wortel, d, zelf) if a else [],
+            "herstel": herstel,
+            # Doet deze Mainframe-map al mee (staat er een lijst van computers in git)? Dan hoort een nieuwe
+            # computer een ja te vragen of de herstelcode te gebruiken, en geen nieuwe hoofdsleutel te maken.
+            "lijst_bestaat": (wortel / VERTROUWD).is_file(),
+            "overstap": {"hoofdsleutel": bool(hoofd), "oude_computers": nog_oud if a else [],
+                         "kan_afronden": bool(a and hoofd and herstel["bewaard"] and not nog_oud)},
+            "schijf": schijf()}
+
+
+def _vereis_actief(map_: Path) -> tuple[Path, str, str, dict, str]:
+    _eis_eigen_sleutel_aan()  # goedkeuren, niet-hier, herstelcode-nieuw en intrekken lopen hier allemaal langs
+    wortel = computer_wortel(map_)
+    a = actief(wortel)
+    k = kring(wortel)
+    d = vertrouwd(wortel)
+    if a is None or k is None or d is None:
+        raise SleutelFout("deze computer heeft nog geen eigen sleutel die door je andere computers vertrouwd wordt; "
+                          "er is niets veranderd")
+    return wortel, a[0], a[1], d, k
+
+
+def goedkeuren(map_: Path, id_: str, code: str, server: bool = False) -> dict:
+    """Ja op "Nieuwe computer X wil je sleutels. Is dit jouw computer?". De code moet kloppen met wat de nieuwe
+    computer zelf laat zien; zo keur je niet per ongeluk een andere goed. Daarna krijgt hij elke sleutel."""
+    wortel, zelf, prive, d, k = _vereis_actief(map_)
+    info = _lees_pub(wortel, id_) if _ID.match(id_ or "") else None
+    if not info or id_ in (HERSTEL, HOOFD):
+        raise SleutelFout("die computer staat niet (meer) in je Mainframe-map; er is niets veranderd")
+    if code_van(info["pub"]) != str(code).strip().upper():
+        raise SleutelFout("de code klopt niet met die computer; er is niets veranderd. Kijk op de nieuwe computer "
+                          "welke code daar staat")
+    if _is_ingetrokken(d, id_, info["pub"]):
+        raise SleutelFout("deze computer is eerder ingetrokken en krijgt geen sleutels meer; er is niets veranderd")
+    if _ik_beperkt(wortel, d):
+        raise SleutelFout("een computer goedkeuren doe je op je eigen computer, niet op een server; "
+                          "er is niets veranderd")
+    server = server or info.get("soort") == "server"
+    if server:
+        # Eerst de lijst (met soort server, ondertekend), daarna de bestanden: zo krijgt de server meteen alles
+        # behalve wat hij bewust niet krijgt. Eerst alle lagen op orde, zodat de server nergens iets leeghaalt.
+        _verspreid_alles(wortel, zelf, prive, d)
+        d.setdefault("computers", {})[id_] = {"pub": info["pub"], "naam": str(info.get("naam") or id_)[:60],
+                                              "door": zelf, "op": time.strftime("%Y-%m-%d"), "soort": "server"}
+        _schrijf_vertrouwd(wortel, d, k)
+    aantal = _schrijf_alles_voor(wortel, zelf, prive, id_, info["pub"])
+    d.setdefault("computers", {})[id_] = {"pub": info["pub"], "naam": str(info.get("naam") or id_)[:60],
+                                          "door": zelf, "op": time.strftime("%Y-%m-%d"),
+                                          **({"soort": "server"} if server else {})}
+    _schrijf_kring_voor(wortel, id_, info["pub"], k, "klik:" + zelf)
+    _schrijf_vertrouwd(wortel, d, k)
+    return {"ok": True, "id": id_, "bestanden": aantal}
+
+
+def _verspreid_alles(wortel: Path, zelf: str, prive: str, d: dict) -> int:
+    """Alles opnieuw voor elke ontvanger (wat al precies zo staat, wordt niet opnieuw geschreven)."""
+    n = 0
+    with _in_kanaal(wortel, zelf, prive):
+        _splits_eigen(wortel, zelf, prive)
+    for id_, pub in _ontvangers(d, zelf).items():
+        n += _schrijf_alles_voor(wortel, zelf, prive, id_, pub)
+    return n
+
+
+def niet_hier(map_: Path, id_: str, namen: list[str], aan: bool = True) -> dict:
+    """Deze namen bewust niet (aan=True) of weer wel (aan=False) op computer id_. Alleen op een computer zonder
+    uitsluitingen. Daarna krijgt elke computer zijn bestanden opnieuw; wat die computer al had, kon hij lezen."""
+    wortel, zelf, prive, d, k = _vereis_actief(map_)
+    if _ik_beperkt(wortel, d):
+        raise SleutelFout("dit doe je op je eigen computer, niet op een server; er is niets veranderd")
+    w = (d.get("computers") or {}).get(id_)
+    if not isinstance(w, dict) or id_ == zelf:
+        raise SleutelFout("die computer staat niet in de lijst (of het is deze computer); er is niets veranderd")
+    los = [n for n in namen if not _ENV_NAAM.match(n)]
+    if los:
+        raise SleutelFout("die naam kan niet: gebruik letters, cijfers en _; er is niets veranderd")
+    huidig = _namen(w.get("niet"))
+    nieuw = (huidig | set(namen)) if aan else (huidig - set(namen))
+    if nieuw:
+        w["niet"] = sorted(nieuw)
+    else:
+        w.pop("niet", None)
+    _schrijf_vertrouwd(wortel, d, k)
+    n = _verspreid_alles(wortel, zelf, prive, d)
+    return {"ok": True, "id": id_, "niet": sorted(niet_voor(d, id_, wortel)), "bestanden": n}
+
+
+def _nieuwe_herstel(wortel: Path, zelf: str, prive: str, d: dict, k: str) -> str:
+    """Een nieuw herstelpaar; schrijft alles ervoor en zet hem in de vertrouwde lijst. Geeft de herstelcode (de
+    privesleutel) terug: die wordt een keer getoond en daarna nergens bewaard."""
+    herstel_prive = secrets.token_hex(32)
+    herstel_pub = _publiek(herstel_prive)
+    map_h = Path(wortel) / KLUIS / HERSTEL
+    nieuw = Path(wortel) / KLUIS / (HERSTEL + ".nieuw")
+    shutil.rmtree(nieuw, ignore_errors=True)
+    nieuw.mkdir(parents=True)
+    try:
+        for p, waarden in _alle_basissen(wortel, zelf, prive).items():
+            _schrijf_voor(nieuw / kluis_pad(wortel, HERSTEL, p).name, waarden, herstel_pub)
+        _schrijf_voor(nieuw / "kring.kluis", {"MAINFRAME_KRING": k, "MAINFRAME_BEWIJS": "herstel:" + _bewijs_hoofd(
+            _herstel_mac(herstel_prive), "kring|" + k)}, herstel_pub)
+        # Proef: de nieuwe herstelcode opent wat er net voor hem is geschreven.
+        with _zonder_kanaal():
+            for v in nieuw.iterdir():
+                _ontsleutel(v, herstel_prive)
+    except BaseException:
+        shutil.rmtree(nieuw, ignore_errors=True)
+        raise
+    shutil.rmtree(map_h, ignore_errors=True)
+    os.replace(nieuw, map_h)
+    d["herstel"] = herstel_pub
+    _schrijf_vertrouwd(wortel, d, k)
+    _zet_staat(herstel_bewaard=False, herstel_gemaakt=time.strftime("%Y-%m-%dT%H:%M:%S"))
+    return herstel_prive
+
+
+def herstelcode_nieuw(map_: Path) -> dict:
+    """Nieuwe herstelcode maken, vanaf elke computer die nog werkt. De vorige werkt daarna niet meer."""
+    wortel, zelf, prive, d, k = _vereis_actief(map_)
+    return {"ok": True, "herstelcode": _nieuwe_herstel(wortel, zelf, prive, d, k)}
+
+
+def herstelcode_bewaard() -> dict:
+    _zet_staat(herstel_bewaard=True, herstel_bewaard_op=time.strftime("%Y-%m-%dT%H:%M:%S"))
+    return {"ok": True}
+
+
+def intrekken(map_: Path, id_: str) -> dict:
+    """Een computer intrekken (kwijt, verkocht). Hij krijgt nooit meer iets: zijn bestanden en zijn openbare
+    sleutel gaan uit de map, hij staat in de lijst ingetrokken, de kring wordt nieuw (zodat hij niemand meer kan
+    goedkeuren) en er komt een nieuwe herstelcode. Wat hij al had, kon hij al lezen: vervang die sleutels bij de
+    dienst zelf. Geeft de nieuwe herstelcode (een keer) en de namen van de sleutels (nooit waarden)."""
+    wortel, zelf, prive, d, k = _vereis_actief(map_)
+    if id_ == zelf:
+        raise SleutelFout("deze computer kun je hier niet intrekken; gebruik Deze computer resetten")
+    w = (d.get("computers") or {}).get(id_)
+    info = _lees_pub(wortel, id_)
+    if not isinstance(w, dict) and not info:
+        raise SleutelFout("die computer staat niet in je lijst; er is niets veranderd")
+    pubs = {x for x in ((w or {}).get("pub"), (info or {}).get("pub")) if x}
+    nieuwe_k = secrets.token_hex(32)
+    d = dict(d)
+    d["computers"] = {i: x for i, x in (d.get("computers") or {}).items() if i != id_}
+    erbij = [{"id": id_, "pub": p, "op": time.strftime("%Y-%m-%d")} for p in sorted(pubs)] or [{"id": id_}]
+    d["ingetrokken"] = list(d.get("ingetrokken") or []) + erbij
+    d["hoofd"] = False          # na intrekken laat de hoofdsleutel niemand meer toe
+    for oid, pub in _ontvangers(d, zelf).items():
+        if oid != HERSTEL:
+            _schrijf_kring_voor(wortel, oid, pub, nieuwe_k, "oud:" + _bewijs_hoofd(k, "kring|" + nieuwe_k))
+    _zet_kring(wortel, nieuwe_k)
+    _schrijf_vertrouwd(wortel, d, nieuwe_k)
+    herstelcode = _nieuwe_herstel(wortel, zelf, prive, d, nieuwe_k)
+    # De bestanden van die computer blijven staan: hij kon ze al lezen (daarom de lijst om sleutels te vervangen),
+    # er komt niets nieuws meer bij, en weghalen botst in git met de ingetrokken computer zelf.
+    shutil.rmtree(Path(wortel) / KLUIS / HOOFD, ignore_errors=True)
+    # De openbare sleutel blijft staan: hij staat in de lijst ingetrokken, dus hij krijgt niets en wacht ook niet
+    # op een ja. Weghalen zou in git botsen met de ingetrokken computer, die hem elke dag bijwerkt (gezien), en
+    # dan krijgt die het bericht hieronder nooit binnen.
+    # Een bericht voor de ingetrokken computer zelf, ondertekend met de OUDE kring (de enige die hij kent): komt
+    # hij nog online, dan weet hij zeker dat hij is ingetrokken en wist Mainframe OS daar de inlogs. Wie de oude
+    # kring niet kent, kan dit bericht niet maken; wie hem wel kent, kan hiermee alleen deze computer stilzetten.
+    _schrijf_json(_ingetrokken_pad(wortel, id_),
+                  {"id": id_, "pubs": sorted(pubs), "op": time.strftime("%Y-%m-%d"),
+                   "mac": _bewijs_hoofd(k, _ingetrokken_tekst(id_, sorted(pubs)))})
+    namen = sorted({n for w_ in _alle_basissen(wortel, zelf, prive).values() for n in w_})
+    return {"ok": True, "herstelcode": herstelcode, "namen": namen}
+
+
+def _ingetrokken_pad(wortel: Path, id_: str) -> Path:
+    if not _ID.match(id_ or ""):
+        raise SleutelFout("onbekende computer")
+    return Path(wortel) / COMPUTERS / f"{id_}.ingetrokken"
+
+
+def _ingetrokken_tekst(id_: str, pubs: list) -> str:
+    return "ingetrokken|" + id_ + "|" + ",".join(pubs)
+
+
+def ben_ingetrokken(wortel: Path) -> bool:
+    """Is deze computer ingetrokken op een andere computer? Alleen ja als het bericht klopt met de kring die deze
+    computer zelf kent en over zijn eigen openbare sleutel gaat. Bij twijfel nee: dan wist er niets."""
+    try:
+        dc = deze_computer(wortel, maak=False)
+        prive = eigen_sleutel()
+        k = kring(wortel)
+        if not (dc and prive and k):
+            return False
+        f = _ingetrokken_pad(wortel, dc["id"])
+        if not f.is_file():
+            return False
+        b = json.loads(f.read_text(encoding="utf-8"))
+        pubs = b.get("pubs")
+        if b.get("id") != dc["id"] or not isinstance(pubs, list) or _publiek(prive) not in pubs:
+            return False
+        verwacht = _bewijs_hoofd(k, _ingetrokken_tekst(dc["id"], [str(x) for x in pubs]))
+        return hmac.compare_digest(str(b.get("mac") or ""), verwacht)
+    except (SleutelFout, OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def reset(map_: Path) -> dict:
+    """Deze computer resetten: een nieuw sleutelpaar. Werkt de oude sleutel nog, dan neemt deze computer alles
+    zelf mee naar het nieuwe paar en blijft hij vertrouwd. Werkt hij niet meer, dan wordt deze computer als
+    nieuw: goedkeuren op een andere computer of de herstelcode."""
+    _eis_eigen_sleutel_aan()
+    _eis_schijf()
+    wortel = computer_wortel(map_)
+    dc = deze_computer(wortel, maak=True)
+    a = actief(wortel)
+    k = kring(wortel)
+    d = vertrouwd(wortel)
+    oud = eigen_sleutel()
+    if a and k and d:
+        alles = _alle_basissen(wortel, a[0], a[1])
+        nieuw = secrets.token_hex(32)
+        pub = _publiek(nieuw)
+        with _in_kanaal(wortel, a[0], nieuw):
+            for p, waarden in alles.items():
+                _schrijf_versleuteld(kluis_pad(wortel, a[0], p), waarden, nieuw)
+                if _ontsleutel(kluis_pad(wortel, a[0], p), nieuw) != waarden:
+                    raise SleutelFout("de nieuwe sleutel geeft niet precies hetzelfde terug; er is niets veranderd")
+                _onthoud(kluis_pad(wortel, a[0], p), waarden, nieuw)
+        d.setdefault("computers", {})[a[0]] = {"pub": pub, "naam": dc["naam"], "door": a[0],
+                                               "op": time.strftime("%Y-%m-%d")}
+        _schrijf_veilig(_computer_sleutel_pad(), (nieuw + "\n").encode())
+        _schrijf_vertrouwd(wortel, d, k)
+        _schrijf_kring_voor(wortel, a[0], pub, k, "oud:" + _bewijs_hoofd(k, "kring|" + k))
+        _publiceer_pub(wortel, dc, nieuw)
+        # De verspreide versies voor anderen bleven gelijk; die van deze computer is net opnieuw geschreven.
+        return {"ok": True, "stand": "actief", "code": code_van(pub)}
+    # Geen werkende sleutel: als nieuw beginnen.
+    if k and d and dc and oud:
+        with contextlib.suppress(SleutelFout):
+            d2 = dict(d)
+            d2["computers"] = {i: x for i, x in (d.get("computers") or {}).items() if i != dc["id"]}
+            _schrijf_vertrouwd(wortel, d2, k)
+    _zet_kring(wortel, None)
+    dc = _nieuw_als_ingetrokken(wortel)
+    if not _is_ingetrokken(_lees_vertrouwd_ruw(wortel) or {}, dc["id"]):
+        # Alleen de eigen map opruimen; die van een ingetrokken id blijft staan (weghalen botst in git).
+        shutil.rmtree(Path(wortel) / KLUIS / dc["id"], ignore_errors=True)
+    with contextlib.suppress(OSError):
+        _computer_sleutel_pad().unlink()
+    prive = _maak_eigen_sleutel()
+    info = _publiceer_pub(wortel, dc, prive)
+    return {"ok": True, "stand": "wacht", "code": info["code"]}
+
+
+def _nieuw_als_ingetrokken(wortel: Path, d: dict | None = None) -> dict:
+    """Is deze computer ingetrokken (zijn id of zijn eigen sleutel staat bij ingetrokken), dan begint hij als een
+    nieuwe computer: een nieuw id (de naam blijft) en zijn oude sleutelpaar weg. Een ingetrokken id of sleutel
+    komt nooit meer terug; zo kan een teruggevonden computer weer meedoen met een ja of de herstelcode.
+    Zonder geldige lijst wordt de ruwe lijst gebruikt: die kan hier alleen een nieuw id opleveren, nooit toegang."""
+    dc = deze_computer(wortel, maak=True)
+    if d is None:
+        d = _lees_vertrouwd_ruw(wortel) or {}
+    oud = eigen_sleutel()
+    try:
+        oud_pub = _publiek(oud) if oud else None
+    except SleutelFout:
+        oud_pub = None
+    if not (_is_ingetrokken(d, dc["id"]) or (oud_pub and _is_ingetrokken(d, "-", oud_pub))):
+        return dc
+    with contextlib.suppress(OSError):
+        _computer_sleutel_pad().unlink()
+    pad = Path(wortel) / DEZE_COMPUTER
+    try:
+        oude = json.loads(pad.read_text(encoding="utf-8"))
+        if not isinstance(oude, dict):
+            oude = {}
+    except (OSError, ValueError):
+        oude = {}
+    nieuw_id = secrets.token_hex(6)
+    while _is_ingetrokken(d, nieuw_id) or nieuw_id in (HERSTEL, HOOFD):
+        nieuw_id = secrets.token_hex(6)
+    oude.update({"versie": 1, "id": nieuw_id, "naam": dc["naam"], "sinds": time.strftime("%Y-%m-%dT%H:%M:%S")})
+    tmp = pad.with_name(pad.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(oude, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, pad)
+    return {"id": nieuw_id, "naam": dc["naam"]}
+
+
+def nieuwe_computer(map_: Path, server: bool = False) -> dict:
+    """Een nieuwe computer zonder herstelcode: eigen sleutelpaar, openbare sleutel in git, en wachten op een ja
+    op een andere computer. Geeft de code die je daar terugziet.
+
+    server=True (de installatie op een server, 10 dec 2026): een server in een datacentrum heeft geen
+    schijfversleuteling, dus geen schijfeis. Hij meldt zich als server: dan krijgt hij nooit de Hostinger-code."""
+    _eis_eigen_sleutel_aan()
+    if not server:
+        _eis_schijf()
+    wortel = computer_wortel(map_)
+    dc = _nieuw_als_ingetrokken(wortel)
+    if server:
+        dc = dict(dc, soort="server")
+    prive = _maak_eigen_sleutel(schijf_eis=not server)
+    info = _publiceer_pub(wortel, dc, prive)
+    return {"ok": True, "id": dc["id"], "code": info["code"], "stand": "actief" if actief(wortel) else "wacht"}
+
+
+def met_herstelcode(map_: Path, herstel_prive: str) -> dict:
+    """Een computer zonder andere computer aan: met de herstelcode alles terug, en deze computer vertrouwd."""
+    _eis_eigen_sleutel_aan()
+    _eis_schijf()
+    herstel_prive = herstel_prive.strip().strip('"').lower()
+    if not SLEUTELVORM.match(herstel_prive):
+        raise SleutelFout("dit lijkt geen herstelcode: die bestaat uit 64 tekens, cijfers en de letters a tot f")
+    wortel = computer_wortel(map_)
+    # Eerst bewijzen dat dit de geldige herstelcode is; pas daarna verandert er iets op deze computer.
+    r = _lees_kring_bestand(wortel, HERSTEL, herstel_prive)
+    ruw = _lees_vertrouwd_ruw(wortel)
+    if not r or not ruw or not hmac.compare_digest(
+            r[1], "herstel:" + _bewijs_hoofd(_herstel_mac(herstel_prive), "kring|" + r[0])) \
+            or not hmac.compare_digest(str(ruw.get("mac", "")), _mac(r[0], ruw)) \
+            or ruw.get("herstel") != _publiek(herstel_prive):
+        raise SleutelFout("deze herstelcode opent je sleutels niet (meer); er is niets veranderd. Gebruik de "
+                          "nieuwste herstelcode uit je wachtwoordmanager")
+    d = ruw
+    k = r[0]
+    oude_kring = kring(wortel)
+    dc = _nieuw_als_ingetrokken(wortel, d)
+    nieuw_paar = eigen_sleutel() is None
+    prive = _maak_eigen_sleutel()
+    pub = _publiek(prive)
+    try:
+        return _met_herstelcode_verder(map_, wortel, dc, d, k, prive, pub, herstel_prive)
+    except BaseException:
+        # Niets half laten staan: een net gemaakte sleutel weg en de kring terug. Zo gaat een computer die op
+        # slot stond niet van het slot af door een mislukte poging.
+        if nieuw_paar:
+            with contextlib.suppress(OSError):
+                _computer_sleutel_pad().unlink()
+        with contextlib.suppress(Exception):
+            _zet_kring(wortel, oude_kring)
+        raise
+
+
+def _met_herstelcode_verder(map_: Path, wortel: Path, dc: dict, d: dict, k: str, prive: str, pub: str,
+                            herstel_prive: str) -> dict:
+    _zet_kring(wortel, k)
+    if _is_ingetrokken(d, dc["id"], pub):
+        raise SleutelFout("deze computer is ingetrokken; reset hem eerst. Er is niets veranderd")
+    alles = {}
+    with _zonder_kanaal():
+        for v in kluis_bestanden(wortel, HERSTEL):
+            alles[_basis(v)] = _ontsleutel(v, herstel_prive)
+    for p, waarden in alles.items():
+        doel = kluis_pad(wortel, dc["id"], p)
+        _schrijf_voor(doel, waarden, pub)
+        with _zonder_kanaal():
+            if _ontsleutel(doel, prive) != waarden:
+                raise SleutelFout("het terugzetten gaf niet precies hetzelfde terug; er is niets veranderd")
+    d.setdefault("computers", {})[dc["id"]] = {"pub": pub, "naam": dc["naam"], "door": HERSTEL,
+                                              "op": time.strftime("%Y-%m-%d")}
+    _schrijf_vertrouwd(wortel, d, k)
+    _schrijf_kring_voor(wortel, dc["id"], pub, k, "oud:" + _bewijs_hoofd(k, "kring|" + k))
+    _publiceer_pub(wortel, dc, prive)
+    with _in_kanaal(wortel, dc["id"], prive):
+        teruggezet = herstel(map_, prive)
+    return {"ok": True, "bestanden": len(alles), "teruggezet": teruggezet}
+
+
+def afronden(map_: Path, ja: bool) -> dict:
+    """De overstap afronden: de hoofdsleutel gaat van deze computer. Alleen met een ja van het lid, als er een
+    nieuwe herstelcode is bewaard, als elke bekende computer zijn eigen sleutel heeft, en als het bestand van deze
+    computer voor elk sleutelbestand precies hetzelfde teruggeeft als de gedeelde versie. Bij elke fout: terug.
+    .env.versleuteld blijft in git staan (die is met de oude hoofdsleutel al leesbaar, dus weghalen helpt niet)."""
+    _eis_eigen_sleutel_aan()
+    stand = computers(map_)
+    if not ja:
+        return {"ok": False, "fout": "alleen met een ja; er is niets veranderd"}
+    if not stand["overstap"]["hoofdsleutel"]:
+        return {"ok": True, "al_klaar": True}
+    if not stand["herstel"]["bewaard"]:
+        return {"ok": False, "fout": "maak eerst een nieuwe herstelcode en bewaar hem; er is niets veranderd"}
+    if stand["overstap"]["oude_computers"]:
+        return {"ok": False, "oude_computers": stand["overstap"]["oude_computers"],
+                "fout": "niet al je computers hebben al een eigen sleutel. Zet Mainframe OS daar eerst aan; "
+                        "er is niets veranderd"}
+    wortel, zelf, prive, d, k = _vereis_actief(map_)
+    hoofd = _hoofdsleutel_bestand()
+    with _zonder_kanaal():
+        gedeeld = versleutelde(wortel)
+    eigen = _alle_basissen(wortel, zelf, prive)
+    for oud in gedeeld:
+        p = oud.with_name(oud.name[:-len(ACHTERVOEGSEL)])
+        with _zonder_kanaal():
+            waarden = _ontsleutel(oud, hoofd)
+        if eigen.get(p) != waarden:
+            return {"ok": False, "verschil": [_rel(p, wortel)],
+                    "fout": f"{_rel(p, wortel)}: je eigen versie is nog niet gelijk aan de gedeelde. Wacht een "
+                            "paar minuten en probeer het opnieuw; er is niets veranderd"}
+    voor = lees(wortel)
+    ruw = SLEUTELBESTAND.read_bytes()
+    oude_d = dict(d)
+    try:
+        d["hoofd"] = False
+        _schrijf_vertrouwd(wortel, d, k)
+        SLEUTELBESTAND.unlink()
+        _TUSSENSTAND.clear()
+        if lees(wortel) != voor:
+            raise SleutelFout("zonder hoofdsleutel kwam er iets anders terug")
+    except BaseException as fout:
+        _schrijf_veilig(SLEUTELBESTAND, ruw)
+        _schrijf_vertrouwd(wortel, oude_d, k)
+        _TUSSENSTAND.clear()
+        return {"ok": False, "fout": f"afronden lukte niet ({_kort(fout)}); alles staat weer zoals het was"}
+    shutil.rmtree(Path(wortel) / KLUIS / HOOFD, ignore_errors=True)
+    return {"ok": True}
 
 
 # ---------- de wizard in de browser ----------
@@ -2352,6 +4353,24 @@ def wizard(map_: Path, open_browser: bool = True, poort: int = 0) -> int:
     return 0 if st["klaar"] else 1
 
 
+# Deze commando's werken met de hoofdsleutel zelf (of met de computer-acties); de rest volgt het eigen kanaal.
+_ZONDER_KANAAL = frozenset({"maak", "toon", "bewaard", "plak", "wizard"})
+
+
+def _kanaal_voor(actie: str, map_: Path) -> contextlib.ExitStack:
+    """Werkt deze computer met zijn eigen sleutel (na afronden, of een nieuwe computer die nooit een hoofdsleutel
+    had), dan lezen en schrijven alle gewone commando's zijn eigen bestand. Anders verandert er niets."""
+    stapel = contextlib.ExitStack()
+    if actie not in _ZONDER_KANAAL and actie not in COMPUTER_ACTIES:
+        try:
+            kanaal = _eigen_kanaal(Path(map_), Path(map_) / ".env")
+        except (SleutelFout, OSError, ValueError):
+            kanaal = None
+        if kanaal is not None:
+            stapel.enter_context(kanaal)
+    return stapel
+
+
 def main(argv: list[str]) -> int:
     actie = argv[1] if len(argv) > 1 else "status"
     if actie == "draai":
@@ -2362,7 +4381,9 @@ def main(argv: list[str]) -> int:
         streep = argv.index("--")
         voor = argv[2:streep]
         try:
-            return draai(mainframe_map(voor[0] if voor else None), argv[streep + 1:])
+            map_ = mainframe_map(voor[0] if voor else None)
+            with _kanaal_voor(actie, map_):
+                return draai(map_, argv[streep + 1:])
         except (SleutelFout, OSError, UnicodeDecodeError) as fout:
             print(f"Je sleutels zijn niet te lezen: {_kort(fout)}", file=sys.stderr)
             return 1
@@ -2373,7 +4394,9 @@ def main(argv: list[str]) -> int:
             print(json.dumps({"ok": False, "fout": "gebruik: map-keuze <pad> ja|nee [map]"}))
             return 2
         try:
-            uit = map_keuze(mainframe_map(rest[2] if len(rest) > 2 else None), rest[0], rest[1] == "ja")
+            map_ = mainframe_map(rest[2] if len(rest) > 2 else None)
+            with _kanaal_voor(actie, map_):
+                uit = map_keuze(map_, rest[0], rest[1] == "ja")
         except Exception as fout:  # noqa: BLE001 - altijd JSON, nooit een waarde
             uit = {"ok": False, "fout": f"dat lukte niet ({_kort(fout)})"}
         print(json.dumps(uit, indent=1))
@@ -2389,7 +4412,9 @@ def main(argv: list[str]) -> int:
             print(json.dumps({"ok": False, "fout": "gebruik: kies ja|nee [map] [--ook pad ...]"}))
             return 2
         try:
-            uit = kies(mainframe_map(rest[1] if len(rest) > 1 else None), rest[0] == "ja", ook)
+            map_ = mainframe_map(rest[1] if len(rest) > 1 else None)
+            with _kanaal_voor(actie, map_):
+                uit = kies(map_, rest[0] == "ja", ook)
         except Exception as fout:  # noqa: BLE001 - altijd JSON, nooit een waarde
             uit = {"ok": False, "fout": f"dat lukte niet ({_kort(fout)})"}
         print(json.dumps(uit, indent=1))
@@ -2399,15 +4424,107 @@ def main(argv: list[str]) -> int:
         i = argv.index("--dienst")
         dienst = argv[i + 1] if i + 1 < len(argv) else ""
         argv = argv[:i] + argv[i + 2:]
+    if actie in ("verspreid", "ontvangen", "per-computer", "invoer"):
+        rest = [a for a in argv[2:] if not a.startswith("--")]
+        wacht = 0
+        if "--wacht" in argv:
+            i = argv.index("--wacht")
+            with contextlib.suppress(ValueError, IndexError):
+                wacht = int(argv[i + 1])
+            rest = [a for a in rest if a != (argv[i + 1] if i + 1 < len(argv) else None)]
+        try:
+            if actie == "invoer":
+                m = mainframe_map(rest[1] if len(rest) > 1 else None)
+                with _kanaal_voor("invoer", m):
+                    return invoer(m, rest[0] if rest else "", wacht or 30)
+            if actie == "per-computer":
+                naam = rest[0] if rest and NAAM_PATROON.match(rest[0]) else None
+                m = mainframe_map(rest[1] if naam and len(rest) > 1 else (rest[0] if rest and not naam else None))
+                uit = wacht_per_computer(m, naam, wacht) if wacht else per_computer(m, naam, "--ververs" in argv)
+            elif actie == "verspreid":
+                uit = verspreid(mainframe_map(rest[0] if rest else None))
+            else:
+                uit = ontvangen(mainframe_map(rest[0] if rest else None))
+        except Exception as fout:  # noqa: BLE001 - altijd JSON, nooit een waarde
+            uit = {"ok": False, "fout": f"dat lukte niet ({_kort(fout)})"}
+        print(json.dumps(uit, indent=1))
+        return 0 if uit.get("ok") else 1
     if actie in ("heeft", "invullen"):
         naam = argv[2] if len(argv) > 2 else ""
         map_ = mainframe_map(argv[3] if len(argv) > 3 else None)
-        if actie == "heeft":
-            print("ja" if NAAM_PATROON.match(naam) and heeft(map_, naam) else "nee")
-            return 0
-        return invullen(map_, naam, dienst)
+        with _kanaal_voor(actie, map_):
+            if actie == "heeft":
+                print("ja" if NAAM_PATROON.match(naam) and heeft(map_, naam) else "nee")
+                return 0
+            return invullen(map_, naam, dienst)
+    if actie in COMPUTER_ACTIES:
+        return _computer_actie(actie, argv)
     rest = [a for a in argv[2:] if not a.startswith("--")]
     map_ = mainframe_map(rest[0] if rest else None)
+    # Eigen sleutel per computer: werkt deze computer al met zijn eigen bestand, dan doen deze commando's dat ook.
+    with _kanaal_voor(actie, map_):
+        return _hoofdactie(actie, argv, map_)
+
+
+COMPUTER_ACTIES = ("computers", "ronde", "goedkeuren", "intrekken", "reset", "herstelcode-nieuw",
+                   "herstelcode-bewaard", "nieuwe-computer", "herstelcode", "afronden", "schijf", "niet-hier",
+                   "wel-hier")
+
+
+def _computer_actie(actie: str, argv: list[str]) -> int:
+    """Eigen sleutel per computer (10 dec 2026). Altijd JSON, nooit een sleutelwaarde; alleen herstelcode-nieuw
+    en intrekken geven een keer de nieuwe herstelcode (de blokkade sleutels-niet-tonen weigert die in een gesprek).
+    herstelcode leest de herstelcode van stdin, nooit van de opdrachtregel."""
+    rest = [a for a in argv[2:] if not a.startswith("--")]
+    try:
+        if actie == "schijf":
+            uit = schijf()
+        elif actie == "herstelcode-bewaard":
+            uit = herstelcode_bewaard()
+        elif actie == "goedkeuren":
+            if len(rest) < 2:
+                raise SleutelFout("gebruik: goedkeuren <computer-id> <code> [map] [--server]")
+            uit = goedkeuren(mainframe_map(rest[2] if len(rest) > 2 else None), rest[0], rest[1],
+                             server="--server" in argv)
+        elif actie in ("niet-hier", "wel-hier"):
+            if len(rest) < 2:
+                raise SleutelFout(f"gebruik: {actie} <computer-id> NAAM [NAAM ...] [--map MAP]")
+            m = argv[argv.index("--map") + 1] if "--map" in argv and argv.index("--map") + 1 < len(argv) else None
+            namen = [n for n in rest[1:] if n != m]
+            uit = niet_hier(mainframe_map(m), rest[0], namen, aan=actie == "niet-hier")
+        elif actie == "intrekken":
+            if not rest:
+                raise SleutelFout("gebruik: intrekken <computer-id> [map] --ja")
+            if "--ja" not in argv:
+                raise SleutelFout("alleen met --ja")
+            uit = intrekken(mainframe_map(rest[1] if len(rest) > 1 else None), rest[0])
+        else:
+            map_ = mainframe_map(rest[0] if rest else None)
+            if actie == "computers":
+                uit = computers(map_)
+            elif actie == "ronde":
+                uit = ronde(map_)
+            elif actie in ("reset", "herstelcode-nieuw") and "--ja" not in argv:
+                raise SleutelFout("alleen met --ja")
+            elif actie == "reset":
+                uit = reset(map_)
+            elif actie == "herstelcode-nieuw":
+                uit = herstelcode_nieuw(map_)
+            elif actie == "nieuwe-computer":
+                uit = nieuwe_computer(map_, server="--server" in argv)
+            elif actie == "herstelcode":
+                uit = met_herstelcode(map_, sys.stdin.readline())
+            else:
+                uit = afronden(map_, "--ja" in argv)
+    except SleutelFout as fout:
+        uit = {"ok": False, "fout": str(fout)}
+    except Exception as fout:  # noqa: BLE001 - altijd JSON, nooit een waarde of traceback
+        uit = {"ok": False, "fout": f"dat lukte niet ({type(fout).__name__}); er is niets veranderd"}
+    print(json.dumps(uit, indent=1))
+    return 1 if uit.get("ok") is False else 0
+
+
+def _hoofdactie(actie: str, argv: list[str], map_: Path) -> int:
     try:
         # Voor Mainframe OS (Instellingen, Sleutels), 25 nov 2026. Alles als JSON; een sleutel gaat nooit via de
         # opdrachtregel (plak leest hem van stdin), zodat hij niet in een proceslijst of logboek komt.
@@ -2427,6 +4544,15 @@ def main(argv: list[str]) -> int:
             return 0
         if actie == "plak":
             sleutel = sys.stdin.readline()
+            if EIGEN_SLEUTEL_PER_COMPUTER and (computer_wortel(map_) / VERTROUWD).is_file():
+                # Eigen sleutel per computer: eerst als herstelcode proberen, daarna als oude hoofdsleutel.
+                try:
+                    uit = met_herstelcode(map_, sleutel)
+                    print(json.dumps({"ok": True, "herstelcode": True, "bestanden": uit.get("teruggezet", {})}))
+                    return 0
+                except SleutelFout:
+                    pass
+            # De hoofdsleutel plakken kan ook met de schijf uit, zoals altijd (besluit 10 dec 2026, avond).
             zet_hoofdsleutel(sleutel, map_)
             print(json.dumps({"ok": True, "bestanden": beveilig(map_)}))
             return 0
