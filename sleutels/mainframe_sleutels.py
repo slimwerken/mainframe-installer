@@ -95,6 +95,10 @@ hoofdsleutel gaat pas weg met `afronden --ja`. Alles JSON, nooit een sleutelwaar
 Een koppeling die een sleutel op deze computer zet, kan pas als er een hoofdsleutel is (Bart, 25 nov 2026):
 `invullen` stopt zonder hoofdsleutel met exitcode 5 en GEEN_HOOFDSLEUTEL=ja.
 
+Start dotenvx niet (Smart App Control op Windows 11 blokkeerde hem op 14 dec 2026 bij een lid, WinError 4551), dan
+leest dit script je sleutels zelf uit de versleutelde versie, in gewoon Python. Alleen lezen; opslaan blijft via
+dotenvx. Zie het blok "lezen zonder dotenvx".
+
 Zelfde opzet als overig/scripts/sleutels.py in Barts eigen Mainframe; dit is de
 versie voor leden (alleen de standaardbibliotheek, Python 3.9+).
 """
@@ -353,19 +357,325 @@ def _dotenvx(args: list[str], prive: str | None = None, vlaggen: bool = True) ->
     if prive:
         omg["DOTENV_PRIVATE_KEY"] = prive
     try:
+        programma = dotenvx()
+    except DotenvxStartNiet:
+        raise
+    except (SleutelFout, OSError, StopIteration, KeyError, tarfile.TarError, zipfile.BadZipFile) as fout:
+        # Niet te downloaden, geen versie voor deze computer, of niet neer te zetten: dotenvx is er niet.
+        raise DotenvxStartNiet(str(fout) if isinstance(fout, SleutelFout)
+                               else f"dotenvx start niet: {type(fout).__name__}") from None
+    try:
         # Op Windows zonder eigen venster: start de app (pythonw, geen console) dit script, dan opende
         # elke gelezen sleutel anders een zwart Terminal-venster (vier meldingen, 7 tot 10 dec 2026).
         # dotenvx schrijft altijd UTF-8. Zonder encoding las Windows dat als cp1252: een waarde met een e met
         # accent of een euroteken kwam anders terug, en opslaan werd geweigerd (gemeten 10 dec 2026, Windows-VM).
-        r = subprocess.run([dotenvx(), *args, *(DOTENVX_VLAGGEN if vlaggen else [])],
+        r = subprocess.run([programma, *args, *(DOTENVX_VLAGGEN if vlaggen else [])],
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
                            env=omg, **_geen_venster())
     except (OSError, subprocess.SubprocessError) as fout:
-        raise SleutelFout(f"dotenvx start niet: {type(fout).__name__}") from None
+        raise DotenvxStartNiet(f"dotenvx start niet: {type(fout).__name__}{_windows_reden(fout)}") from None
     if r.returncode != 0:
         # dotenvx noemt in een fout alleen namen, nooit waarden.
         raise SleutelFout(f"dotenvx {args[0]} lukte niet: {r.stderr.strip()[:200]}")
     return r.stdout
+
+
+# ---------- lezen zonder dotenvx (15 dec 2026) ----------
+#
+# WAAROM. Sinds 14 december 2026 blokkeert Smart App Control op Windows 11 bij een lid dotenvx.exe (WinError
+# 4551: "Een toepassingsbeheerbeleid heeft dit bestand geblokkeerd"). Elke script vond daarna zijn sleutels niet
+# meer: mainframe_env gaf "dotenvx start niet" en "Geen sleutels gevonden". Eerder blokkeerde Smart App Control
+# al Git Bash bij een ander lid (3 dec 2026). Een programma dat Windows weigert, krijgen we niet aan de praat;
+# de sleutels lezen kan ook zonder.
+#
+# WAT. Start dotenvx niet (niet te vinden, niet te downloaden, of geblokkeerd), dan ontsleutelt dit script de
+# versleutelde versie zelf, precies zoals dotenvx dat doet. Alleen LEZEN valt terug: lees() en wat daarop leunt
+# (lees-json voor de app, heeft, draai, mainframe_env). Alles wat iets schrijft, terugzet of vergelijkt (zet,
+# terug, uit, herstel, bijwerken, versleutelen, afronden) roept _ontsleutel zonder terugval aan en stopt dan zoals
+# voorheen met "dotenvx start niet", zonder iets te veranderen. Schrijven blijft dus via dotenvx, want daar is dotenvx de tweede lezer die controleert dat een nieuwe versleutelde
+# versie precies teruggeeft wat erin ging; zonder die controle schrijven we liever niets dan iets dat op een
+# andere computer anders terugkomt.
+#
+# HET FORMAAT (dotenvx 2.33.0 met @dotenvx/primitives en eciesjs, nagemeten met echte dotenvx-bestanden):
+#   NAAM=encrypted:<base64>, en base64 is: tijdelijke openbare sleutel (65 bytes, 04||X||Y op secp256k1),
+#   nonce (16 bytes), GCM-tag (16 bytes), versleutelde tekst. Sleutel voor AES-256-GCM =
+#   HKDF-SHA256(tijdelijke openbare sleutel || gedeeld punt (65 bytes, ongecomprimeerd), zonder salt en info).
+#   Na het ontsleutelen doet `dotenvx get` nog een ding: tussen dubbele aanhalingstekens of zonder
+#   aanhalingstekens wordt \$ een $ (en zou een losse $NAAM worden ingevuld); tussen enkele blijft alles letterlijk.
+#   Dit script schrijft elke $ buiten enkele aanhalingstekens als \$ (_regel_voor_dotenvx), en de versie van voor
+#   23 nov 2026 zette een $ altijd tussen enkele. Een losse $NAAM, ${...} of $(...) buiten enkele aanhalingstekens
+#   komt dus niet uit dit script; zo'n naam laten we hier weg (nooit iets uitvoeren of raden) en melden we.
+#
+# Alleen de standaardbibliotheek: secp256k1 en HKDF in gewoon Python, AES-GCM met het pakket cryptography als
+# dat er is (sneller en breed nagekeken) en anders in gewoon Python. Zo werkt het ook bij een lid zonder extra
+# pakketten, en een pakket met een eigen .pyd kan Smart App Control net zo goed blokkeren.
+
+
+class DotenvxStartNiet(SleutelFout):
+    """dotenvx is er niet of start niet (geblokkeerd door Windows, niet te downloaden). Lezen kan dan zonder."""
+
+
+# Een keer per proces: start dotenvx niet, dan niet bij elke sleutel opnieuw proberen (een download die niet
+# lukt, kan minuten duren). Schrijven probeert het wel elke keer, dat heeft dotenvx echt nodig.
+_ZONDER_DOTENVX: list[str] = []
+# Namen die zonder dotenvx niet precies te lezen waren (een losse $NAAM buiten enkele aanhalingstekens). Nooit
+# een waarde; mainframe_env meldt ze.
+OVERGESLAGEN_ZONDER_DOTENVX: set[str] = set()
+
+
+def _windows_reden(fout: BaseException) -> str:
+    """Een uitleg bij een Windows-foutnummer, zonder iets uit de foutmelding zelf (daar staat het pad in)."""
+    nummer = getattr(fout, "winerror", None)
+    if nummer == 4551:
+        return " (WinError 4551: Windows blokkeert dotenvx, Smart App Control)"
+    return f" (WinError {nummer})" if isinstance(nummer, int) else ""
+
+
+_SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+_SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+_SECP_G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+           0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+
+def _jac_dubbel(p):
+    x, y, z = p
+    if not y:
+        return 0, 1, 0
+    p_ = _SECP_P
+    yy = y * y % p_
+    s = 4 * x * yy % p_
+    m = 3 * x * x % p_                       # a = 0 op secp256k1
+    x3 = (m * m - 2 * s) % p_
+    return x3, (m * (s - x3) - 8 * yy * yy) % p_, 2 * y * z % p_
+
+
+def _jac_plus(p, q):
+    if not p[2]:
+        return q
+    if not q[2]:
+        return p
+    p_ = _SECP_P
+    x1, y1, z1 = p
+    x2, y2, z2 = q
+    z1z1, z2z2 = z1 * z1 % p_, z2 * z2 % p_
+    u1, u2 = x1 * z2z2 % p_, x2 * z1z1 % p_
+    s1, s2 = y1 * z2 * z2z2 % p_, y2 * z1 * z1z1 % p_
+    if u1 == u2:
+        return _jac_dubbel(p) if s1 == s2 else (0, 1, 0)
+    h, r = (u2 - u1) % p_, (s2 - s1) % p_
+    hh = h * h % p_
+    hhh = h * hh % p_
+    v = u1 * hh % p_
+    x3 = (r * r - hhh - 2 * v) % p_
+    return x3, (r * (v - x3) - s1 * hhh) % p_, h * z1 * z2 % p_
+
+
+def _maal(k: int, punt: tuple[int, int]) -> tuple[int, int]:
+    """k keer een punt op secp256k1. Alleen voor je eigen sleutel op je eigen computer; geen geheimen van anderen."""
+    uit, extra = (0, 1, 0), (punt[0], punt[1], 1)
+    while k:
+        if k & 1:
+            uit = _jac_plus(uit, extra)
+        extra = _jac_dubbel(extra)
+        k >>= 1
+    x, y, z = uit
+    if not z:
+        raise SleutelFout("de versleutelde versie is niet te lezen")
+    zi = pow(z, -1, _SECP_P)
+    return x * zi * zi % _SECP_P, y * zi * zi * zi % _SECP_P
+
+
+def _geheim_getal(prive: str) -> int:
+    if not SLEUTELVORM.match((prive or "").strip().lower()):
+        raise SleutelFout("de hoofdsleutel heeft niet de vorm van een sleutel (64 tekens 0-9 en a-f)")
+    d = int(prive.strip(), 16)
+    if not 0 < d < _SECP_N:
+        raise SleutelFout("de hoofdsleutel heeft niet de vorm van een sleutel (64 tekens 0-9 en a-f)")
+    return d
+
+
+def publiek_zelf(prive: str) -> str:
+    """De openbare sleutel bij een privesleutel, zoals `dotenvx primitives derive` hem geeft (02/03 en X in hex)."""
+    x, y = _maal(_geheim_getal(prive), _SECP_G)
+    return ("03" if y & 1 else "02") + x.to_bytes(32, "big").hex()
+
+
+def _hkdf_sha256(sleutelstof: bytes, lengte: int = 32) -> bytes:
+    """HKDF (RFC 5869) met SHA-256, zonder salt (dan 32 nullen) en zonder info, zoals eciesjs."""
+    prk = hmac.new(b"\x00" * 32, sleutelstof, hashlib.sha256).digest()
+    uit, blok, i = b"", b"", 1
+    while len(uit) < lengte:
+        blok = hmac.new(prk, blok + bytes([i]), hashlib.sha256).digest()
+        uit += blok
+        i += 1
+    return uit[:lengte]
+
+
+# ---- AES-256-GCM in gewoon Python (alleen als het pakket cryptography er niet is) ----
+
+def _aes_tabellen():
+    sbox = [0] * 256
+    p = q = 1
+    while True:                                  # S-box uit de definitie (FIPS 197), niet overgetikt
+        p = p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)
+        q ^= q << 1
+        q ^= q << 2
+        q ^= q << 4
+        q &= 0xFF
+        if q & 0x80:
+            q ^= 0x09
+        r = q ^ ((q << 1 | q >> 7) & 0xFF) ^ ((q << 2 | q >> 6) & 0xFF) ^ ((q << 3 | q >> 5) & 0xFF) \
+            ^ ((q << 4 | q >> 4) & 0xFF)
+        sbox[p] = r ^ 0x63
+        if p == 1:
+            break
+    sbox[0] = 0x63
+    return sbox
+
+
+_AES_SBOX: list[int] = []
+
+
+def _xtime(a: int) -> int:
+    a <<= 1
+    return (a ^ 0x11B) if a & 0x100 else a
+
+
+def _aes256_sleutels(sleutel: bytes) -> list[list[int]]:
+    if not _AES_SBOX:
+        _AES_SBOX.extend(_aes_tabellen())
+    s = _AES_SBOX
+    w = [list(sleutel[i:i + 4]) for i in range(0, 32, 4)]
+    rcon = 1
+    for i in range(8, 60):
+        t = list(w[i - 1])
+        if i % 8 == 0:
+            t = [s[t[1]] ^ rcon, s[t[2]], s[t[3]], s[t[0]]]
+            rcon = _xtime(rcon)
+        elif i % 8 == 4:
+            t = [s[b] for b in t]
+        w.append([w[i - 8][j] ^ t[j] for j in range(4)])
+    return [sum(w[r * 4:r * 4 + 4], []) for r in range(15)]
+
+
+def _aes_blok(ronde: list[list[int]], blok: bytes) -> bytes:
+    s = _AES_SBOX
+    st = [b ^ k for b, k in zip(blok, ronde[0])]
+    for r in range(1, 15):
+        st = [s[b] for b in st]
+        st = [st[(i + 4 * (i % 4)) % 16] for i in range(16)]           # ShiftRows (kolom voor kolom)
+        if r != 14:
+            nieuw = []
+            for c in range(4):
+                a = st[4 * c:4 * c + 4]
+                alles = a[0] ^ a[1] ^ a[2] ^ a[3]
+                nieuw += [a[i] ^ alles ^ _xtime(a[i] ^ a[(i + 1) % 4]) for i in range(4)]
+            st = nieuw
+        st = [b ^ k for b, k in zip(st, ronde[r])]
+    return bytes(st)
+
+
+def _gf_maal(x: int, y: int) -> int:
+    r = 0xE1 << 120
+    z = 0
+    for i in range(127, -1, -1):
+        if (y >> i) & 1:
+            z ^= x
+        x = (x >> 1) ^ r if x & 1 else x >> 1
+    return z
+
+
+def _ghash(h: int, data: bytes) -> int:
+    y = 0
+    for i in range(0, len(data), 16):
+        y = _gf_maal(y ^ int.from_bytes(data[i:i + 16].ljust(16, b"\x00"), "big"), h)
+    return y
+
+
+def _aes_gcm_open_zelf(sleutel: bytes, nonce: bytes, tekst: bytes, tag: bytes) -> bytes | None:
+    """AES-256-GCM ontsleutelen (NIST SP 800-38D) met een nonce van elke lengte. None als de tag niet klopt."""
+    ronde = _aes256_sleutels(sleutel)
+    h = int.from_bytes(_aes_blok(ronde, b"\x00" * 16), "big")
+    if len(nonce) == 12:
+        j0 = nonce + b"\x00\x00\x00\x01"
+    else:
+        blok = nonce + b"\x00" * (-len(nonce) % 16) + b"\x00" * 8 + (len(nonce) * 8).to_bytes(8, "big")
+        j0 = _ghash(h, blok).to_bytes(16, "big")
+    lengtes = (0).to_bytes(8, "big") + (len(tekst) * 8).to_bytes(8, "big")
+    s = _ghash(h, tekst + b"\x00" * (-len(tekst) % 16) + lengtes)
+    verwacht = bytes(a ^ b for a, b in zip(_aes_blok(ronde, j0), s.to_bytes(16, "big")))
+    if not hmac.compare_digest(verwacht, tag):
+        return None
+    teller = int.from_bytes(j0[12:], "big")
+    uit = bytearray()
+    for i in range(0, len(tekst), 16):
+        teller = (teller + 1) & 0xFFFFFFFF
+        stroom = _aes_blok(ronde, j0[:12] + teller.to_bytes(4, "big"))
+        uit += bytes(a ^ b for a, b in zip(tekst[i:i + 16], stroom))
+    return bytes(uit)
+
+
+def _aes_gcm_open(sleutel: bytes, nonce: bytes, tekst: bytes, tag: bytes) -> bytes | None:
+    try:
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except Exception:  # noqa: BLE001 - niet geinstalleerd, of zelf geblokkeerd: dan in gewoon Python
+        return _aes_gcm_open_zelf(sleutel, nonce, tekst, tag)
+    try:
+        return AESGCM(sleutel).decrypt(nonce, tekst + tag, None)
+    except InvalidTag:
+        return None
+    except Exception:  # noqa: BLE001 - een oude versie zonder nonce van 16 bytes
+        return _aes_gcm_open_zelf(sleutel, nonce, tekst, tag)
+
+
+def ontsleutel_waarde(waarde: str, prive: str) -> str:
+    """Een `encrypted:`-waarde van dotenvx ontsleutelen, zonder dotenvx. SleutelFout zonder waarde erin als het
+    niet lukt (verkeerde hoofdsleutel of een kapotte waarde)."""
+    import base64
+    import binascii
+    try:
+        data = base64.b64decode(waarde[len("encrypted:"):].strip(), validate=True)
+    except (binascii.Error, ValueError):
+        raise SleutelFout("de versleutelde versie is niet te lezen") from None
+    if len(data) < 65 + 16 + 16 or data[0] != 4:
+        raise SleutelFout("de versleutelde versie is niet te lezen")
+    x, y = int.from_bytes(data[1:33], "big"), int.from_bytes(data[33:65], "big")
+    if not (x < _SECP_P and y < _SECP_P and (y * y - x * x * x - 7) % _SECP_P == 0):
+        raise SleutelFout("de versleutelde versie is niet te lezen")
+    gx, gy = _maal(_geheim_getal(prive), (x, y))
+    gedeeld = b"\x04" + gx.to_bytes(32, "big") + gy.to_bytes(32, "big")
+    sleutel = _hkdf_sha256(data[:65] + gedeeld)
+    tekst = _aes_gcm_open(sleutel, data[65:81], data[97:], data[81:97])
+    if tekst is None:
+        raise SleutelFout("deze hoofdsleutel opent je versleutelde sleutels niet; er is niets veranderd")
+    try:
+        return tekst.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SleutelFout("de versleutelde versie is niet te lezen") from None
+
+
+def _ontsleutel_zonder_dotenvx(doel: Path, prive: str) -> dict[str, str]:
+    """Wat `dotenvx get -f doel --format json` teruggeeft, zonder dotenvx (zie het blok hierboven)."""
+    try:
+        tekst = Path(doel).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise SleutelFout("de versleutelde versie is niet te lezen") from None
+    uit: dict[str, str] = {}
+    for naam, (waarde, ruw, q) in _lees(tekst).items():
+        if not ruw.startswith("encrypted:"):
+            uit[naam] = waarde                  # alleen DOTENV_PUBLIC_KEY staat onversleuteld in deze bestanden
+            continue
+        open_ = ontsleutel_waarde(ruw, prive)
+        if q != "'":
+            # dotenvx vult hier nog in; \$ wordt $. Een losse $ (zoals $NAAM, ${...} of $(...)) schrijft dit script
+            # nooit zo weg (zie boven): niet raden en zeker niets uitvoeren, die naam laten we weg.
+            if "$" in open_.replace("\\$", ""):
+                OVERGESLAGEN_ZONDER_DOTENVX.add(naam)
+                continue
+            open_ = open_.replace("\\$", "$")
+        uit[naam] = open_
+    return uit
 
 
 # ---------- hoofdsleutel ----------
@@ -802,24 +1112,35 @@ def _schrijf_versleuteld(doel: Path, waarden: dict[str, str], prive: str) -> Non
         _verspreid(_basis(doel), alles)
 
 
-def _ontsleutel(doel: Path, prive: str) -> dict[str, str]:
+def _ontsleutel(doel: Path, prive: str, terugval: bool = False) -> dict[str, str]:
     """Namen en waarden uit een versleuteld bestand. Een kluisbestand (s-...kluis) leest samen met zijn laag
-    (b-...kluis, de sleutels die niet op elke computer staan, zie _schrijf_voor); de laag wint."""
-    uit = _ontsleutel_een(doel, prive)
+    (b-...kluis, de sleutels die niet op elke computer staan, zie _schrijf_voor); de laag wint.
+
+    terugval=True (alleen lees(), 15 dec 2026): start dotenvx niet, dan zelf ontsleutelen. Alles wat daarna
+    iets schrijft, terugzet of vergelijkt, roept dit zonder terugval aan en stopt dan zoals voorheen."""
+    uit = _ontsleutel_een(doel, prive, terugval)
     laag = _laag_van(Path(doel))
     if laag is not None and laag.is_file():
-        uit.update(_ontsleutel_een(laag, prive))
+        uit.update(_ontsleutel_een(laag, prive, terugval))
     return uit
 
 
-def _ontsleutel_een(doel: Path, prive: str) -> dict[str, str]:
-    # Een eigen lege map voor het sleutelbestand van dotenvx: /dev/null bestaat niet op Windows.
-    with tempfile.TemporaryDirectory(prefix="mainframe-sleutels-") as werk:
-        try:
-            uit = json.loads(_dotenvx(["get", "-f", str(doel), "-fk", str(Path(werk) / ".env.keys"),
-                                       "--format", "json"], prive))
-        except ValueError:
-            raise SleutelFout("de versleutelde versie is niet te lezen") from None
+def _ontsleutel_een(doel: Path, prive: str, terugval: bool = False) -> dict[str, str]:
+    uit: dict[str, str] | None = None
+    if not (terugval and _ZONDER_DOTENVX):
+        # Een eigen lege map voor het sleutelbestand van dotenvx: /dev/null bestaat niet op Windows.
+        with tempfile.TemporaryDirectory(prefix="mainframe-sleutels-") as werk:
+            try:
+                uit = json.loads(_dotenvx(["get", "-f", str(doel), "-fk", str(Path(werk) / ".env.keys"),
+                                           "--format", "json"], prive))
+            except DotenvxStartNiet as fout:
+                if not terugval:
+                    raise
+                _ZONDER_DOTENVX.append(str(fout))      # lezen kan zonder (15 dec 2026), zie hierboven
+            except ValueError:
+                raise SleutelFout("de versleutelde versie is niet te lezen") from None
+    if uit is None:
+        uit = _ontsleutel_zonder_dotenvx(doel, prive)
     uit.pop("DOTENV_PUBLIC_KEY", None)
     if any(isinstance(v, str) and v.startswith("encrypted:") for v in uit.values()):
         raise SleutelFout("deze hoofdsleutel opent je versleutelde sleutels niet; er is niets veranderd")
@@ -1435,11 +1756,11 @@ def _verhuis_app_lokaal(map_: Path, p: Path, prive: str) -> tuple[str, list[str]
     geheim = {n: w for n, w in parse(tekst).items() if is_geheim(n, w)}
     if not geheim:
         return "", [], []
-    nu = lees(map_)
+    nu = lees(map_, terugval=False)
     erbij = {n: w for n, w in geheim.items() if not nu.get(n)}
     if erbij:
         zet(map_, erbij)
-    nu = lees(map_)
+    nu = lees(map_, terugval=False)
     verhuisd = sorted(n for n, w in geheim.items() if nu.get(n) == w)
     anders = sorted(n for n in geheim if n not in verhuisd)
     if verhuisd:
@@ -2070,11 +2391,13 @@ def _stempel(p: Path):
     return st.st_mtime_ns, st.st_size
 
 
-def lees(map_: Path) -> dict[str, str]:
+def lees(map_: Path, terugval: bool = True) -> dict[str, str]:
     """Alle namen en waarden van de sleutels in deze map, in het geheugen.
 
     Zolang er een leesbare .env is (bestand of verwijzing naar een bestand), is die de bron. Is die er
-    niet, dan de versleutelde versie, ontsleuteld met de hoofdsleutel. Anders leeg. Print nooit iets."""
+    niet, dan de versleutelde versie, ontsleuteld met de hoofdsleutel. Anders leeg. Print nooit iets.
+    Start dotenvx niet, dan ontsleutelt dit zelf (15 dec 2026); terugval=False voor wie daarna iets
+    schrijft of vergelijkt (die stopt dan zoals voorheen met "dotenvx start niet")."""
     p = Path(map_) / ".env"
     if p.is_file():
         waarden = parse(p.read_text(encoding="utf-8"))
@@ -2084,7 +2407,7 @@ def lees(map_: Path) -> dict[str, str]:
         kanaal = _eigen_kanaal(map_, p)
         if kanaal is not None:
             with kanaal:
-                return lees(map_)
+                return lees(map_, terugval)
     v = versleuteld_pad(p)
     stempel = _stempel(v)
     if stempel is None:
@@ -2092,11 +2415,11 @@ def lees(map_: Path) -> dict[str, str]:
     prive = hoofdsleutel()
     if not prive:
         return {}
-    merk = (stempel, hashlib.sha256(prive.encode()).hexdigest())
+    merk = (stempel, hashlib.sha256(prive.encode()).hexdigest(), terugval)
     vorige = _TUSSENSTAND.get(str(v))
     if vorige and vorige[0] == merk:
         return dict(vorige[1])
-    waarden = {n: w for n, w in _ontsleutel(v, prive).items() if isinstance(w, str)}
+    waarden = {n: w for n, w in _ontsleutel(v, prive, terugval).items() if isinstance(w, str)}
     _TUSSENSTAND[str(v)] = (merk, dict(waarden))
     return waarden
 
@@ -3101,7 +3424,10 @@ def _publiek(prive: str) -> str:
     """De openbare sleutel bij een privesleutel. Een keer per proces per sleutel: dotenvx starten kost tijd."""
     if prive in _PUBLIEK:
         return _PUBLIEK[prive]
-    pub = _dotenvx(["primitives", "derive", prive], vlaggen=False).strip().strip('"')
+    try:
+        pub = _dotenvx(["primitives", "derive", prive], vlaggen=False).strip().strip('"')
+    except DotenvxStartNiet:
+        pub = publiek_zelf(prive)                      # dotenvx start niet (15 dec 2026): zelf uitrekenen
     if not _PUB.match(pub):
         raise SleutelFout("dotenvx gaf geen geldige openbare sleutel terug")
     _PUBLIEK[prive] = pub
@@ -4178,7 +4504,7 @@ def afronden(map_: Path, ja: bool) -> dict:
             return {"ok": False, "verschil": [_rel(p, wortel)],
                     "fout": f"{_rel(p, wortel)}: je eigen versie is nog niet gelijk aan de gedeelde. Wacht een "
                             "paar minuten en probeer het opnieuw; er is niets veranderd"}
-    voor = lees(wortel)
+    voor = lees(wortel, terugval=False)
     ruw = SLEUTELBESTAND.read_bytes()
     oude_d = dict(d)
     try:
@@ -4186,7 +4512,7 @@ def afronden(map_: Path, ja: bool) -> dict:
         _schrijf_vertrouwd(wortel, d, k)
         SLEUTELBESTAND.unlink()
         _TUSSENSTAND.clear()
-        if lees(wortel) != voor:
+        if lees(wortel, terugval=False) != voor:
             raise SleutelFout("zonder hoofdsleutel kwam er iets anders terug")
     except BaseException as fout:
         _schrijf_veilig(SLEUTELBESTAND, ruw)
