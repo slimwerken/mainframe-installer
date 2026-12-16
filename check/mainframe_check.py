@@ -549,9 +549,22 @@ def check_script(m: Path, id_: str, naam: str, pad: str, wat_nu: str) -> dict | 
     return uitkomst(id_, naam, FOUT, "Deze controle gaf een waarschuwing.", ernst="advies", door="claude", wat_nu=wat_nu)
 
 
+def jarvis_uitgezet(m: Path) -> bool:
+    """Staat Jarvis uit in de app (Instellingen, Onderdelen)? Bijvoorbeeld omdat het lid in de installer
+    Zonder Jarvis verder koos (Bart, 16 dec 2026: een Gemini-sleutel is niet meer verplicht)."""
+    try:
+        staat = json.loads((m / ".mainframe" / "app" / ".operator-data" / "workspace.json").read_text(encoding="utf-8"))
+        return (staat.get("settings") or {}).get("onderdelen", {}).get("jarvis") is False
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def check_stem(m: Path, sloten: dict | None) -> dict | None:
-    """Alleen als Jarvis voor dit lid open staat (cursus: vanaf de week waarin Jarvis opengaat)."""
+    """Alleen als Jarvis voor dit lid open staat (cursus: vanaf de week waarin Jarvis opengaat) en het lid
+    hem niet zelf uit heeft gezet."""
     if not sloten or not (sloten.get("open") or {}).get("jarvis", False):
+        return None
+    if jarvis_uitgezet(m):
         return None
     naam = "Jarvis heeft een stem"
     # Via het sleutelscript: dat leest de leesbare .env, of de versleutelde versie als het lid zijn codes
