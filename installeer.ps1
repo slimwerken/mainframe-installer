@@ -14,10 +14,10 @@ $ProgressPreference = "SilentlyContinue"
 $Bronnen = @("https://raw.githubusercontent.com/slimwerken/mainframe-installer/main", "https://slimwerken.ai/installeer")
 # MF_BRONNEN: alleen voor /installer-test (een proefversie op een vaste GitHub-commit).
 if ($env:MF_BRONNEN) { $Bronnen = $env:MF_BRONNEN -split ' ' }
-$WizardZip = "wizard-a764e87e26.zip"
+$WizardZip = "wizard-29293ec769.zip"
 # De SHA-256 van precies die zip, vastgezet door scripts/publiceer.py. Een zip die hier
 # niet op klopt wordt nooit uitgepakt of gestart. Veiligheidscheck 23 okt 2026 (M6).
-$WizardSha256 = "a764e87e26176e65e88246d9f69d4f692de53e83de4c31d7fffcd0e79cadc0a8"
+$WizardSha256 = "29293ec769aac437af104d27d1a70ebe077aa146351547d5d3b6f6e43d1efb1c"
 $Map = Join-Path $env:USERPROFILE ".mainframe-installer"
 
 Write-Host ""
