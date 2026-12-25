@@ -991,7 +991,53 @@ def _is_werkmap_kopie(map_: Path) -> bool:
 
 
 def _door(wortel: str, mappen: list[str]) -> list[str]:
-    return [m for m in mappen if m not in OVERSLAAN_MAPPEN and not _is_werkmap_kopie(Path(wortel) / m)]
+    if is_bedrijfsmap(Path(wortel)):     # Enterprise: jouw hoofdsleutel hoort alleen bij wat van jou is
+        mappen = [m for m in mappen if m in ("ik", "mijn-projecten")]
+    return [m for m in mappen if m not in OVERSLAAN_MAPPEN and not _is_werkmap_kopie(Path(wortel) / m)
+            and not (Path(wortel) / m / TEAMSLEUTEL).is_dir()]
+
+
+# Een gedeelde map in een Enterprise-Mainframe (team, directie, bedrijf) heeft een eigen teamsleutel (23 dec 2026).
+# Alles daarover staat in mainframe_teamsleutels.py; hier alleen de deur ernaartoe. De hoofdsleutel van dit lid
+# hoort daar niet bij, dus de gewone ronde (bijwerken, versleutelen, terugzetten) slaat zo'n map over (_door).
+TEAMSLEUTEL = ".teamsleutel"
+TEAMS_BEKEND = "teamsleutels.json"
+
+
+def is_teammap(map_: Path) -> bool:
+    """Heeft deze map een eigen teamsleutel? Te zien aan de map zelf, of deze computer kent hem al."""
+    if (Path(map_) / TEAMSLEUTEL).is_dir():
+        return True
+    try:
+        mappen = json.loads((CONFIG / TEAMS_BEKEND).read_text(encoding="utf-8")).get("mappen")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(mappen, list) and os.path.realpath(map_) in mappen
+
+
+_GEDEELD = re.compile(r"^(bedrijf|bedrijfsprojecten|directie|(team|afdeling)(-.+)?)$")
+
+
+def is_gedeelde_map(map_: Path) -> bool:
+    """Een map die collega's ook zien, in een Enterprise-Mainframe."""
+    p = Path(os.path.abspath(map_))
+    return bool(_GEDEELD.match(p.name)) and is_bedrijfsmap(p.parent)
+
+
+def _team(map_: Path):
+    """mainframe_teamsleutels als dit een gedeelde map met eigen teamsleutel is, anders None."""
+    if not is_teammap(map_):
+        return None
+    hier = str(Path(__file__).resolve().parent)
+    if hier not in sys.path:
+        sys.path.insert(0, hier)
+    # Draait dit als los programma, dan heet het __main__: zonder deze regel laadt Python het twee keer.
+    sys.modules.setdefault("mainframe_sleutels", sys.modules[__name__])
+    try:
+        import mainframe_teamsleutels
+    except ImportError:
+        raise SleutelFout("het script mainframe_teamsleutels.py ontbreekt (typ /update); er is niets veranderd") from None
+    return mainframe_teamsleutels
 
 
 def kandidaten(map_: Path) -> list[Path]:
@@ -1330,8 +1376,69 @@ GITIGNORE_REGELS = ("# Mainframe: de versleutelde sleutels mogen mee naar GitHub
                     "!.env.versleuteld", "!.env*.versleuteld")
 
 
+# Bij Enterprise is de Mainframe-map zelf de gedeelde map van het bedrijf (23 dec 2026). Wat de app daar over een
+# persoon neerzet, hoort niet bij de collega's: je eigen sleutels, je gesprekken en wat het Mainframe over je weet.
+PRIVE_IN_BEDRIJFSMAP = ("/.env*", "/.mainframe/", "/.operator-data/", "/logboek/", "/docs/logs/", "/kennis/over-mij.md",
+                        "/kennis/notities.md", "/kennis/notities/", "/kennis/bronnen/", "/kennis/gesprekken/",
+                        "/kennis/uit-chatgpt-en-claude.md", "/kennis/grote-bestanden.md",
+                        "/kennis/integraties/welke-koppeling.md", "/ik/", "/mijn-projecten/")
+
+
+def is_bedrijfsmap(map_: Path) -> bool:
+    """Is dit de gedeelde hoofdmap van een Enterprise-Mainframe? De aansluiting op het bedrijf staat er dan in."""
+    try:
+        d = json.loads((Path(map_) / ".mainframe" / "aansluiting.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(d, dict) and bool(d.get("github_org"))
+
+
+def bedrijfsmap_dicht(map_: Path) -> bool:
+    """Houdt in een bedrijfsmap alles wat van een persoon is uit git. In .git/info/exclude, dus alleen op deze
+    computer: de gedeelde .gitignore blijft van het bedrijf. True als er iets bijkwam."""
+    if not is_bedrijfsmap(map_):
+        return False
+    exclude = Path(map_) / ".git" / "info" / "exclude"
+
+    def regels() -> list[str]:
+        try:
+            return exclude.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+    voor = regels()
+    for regel in PRIVE_IN_BEDRIJFSMAP:
+        _git_exclude(Path(map_), regel)
+    # Een oudere app zette hier de versleutelde sleutels open voor git, en dat wint van exclude.
+    gi = Path(map_) / ".gitignore"
+    try:
+        tekst = gi.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        tekst = ""
+    schoon = [r for r in tekst.splitlines() if r.strip() not in GITIGNORE_REGELS]
+    if len(schoon) != len(tekst.splitlines()):
+        _schrijf_veilig(gi, ("\n".join(schoon).rstrip("\n") + "\n").encode())
+        return True
+    return regels() != voor
+
+
+def bedrijfsmap_lekt(map_: Path) -> list[str]:
+    """Persoonlijke bestanden die in een bedrijfsmap toch met git meegaan, bijvoorbeeld omdat ze er al in stonden.
+    /einde kijkt hiernaar voor hij iets deelt."""
+    if not is_bedrijfsmap(map_):
+        return []
+    bedrijfsmap_dicht(map_)
+    code, uit, _ = _git(Path(map_), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+                        *(":(top)" + r.strip("/") for r in PRIVE_IN_BEDRIJFSMAP), timeout=60)
+    if code != 0:
+        raise SleutelFout("kon niet nakijken of er iets persoonlijks in de gedeelde map staat")
+    return sorted(p for p in uit.split("\0") if p and not p.endswith((".gitkeep", ".example", ".voorbeeld")))
+
+
 def gitignore_openzetten(map_: Path) -> bool:
     """Zet de versleutelde versies open voor git; de leesbare .env blijft genegeerd."""
+    if is_bedrijfsmap(map_):          # daar zijn dit de sleutels van een persoon in de map van het hele bedrijf
+        bedrijfsmap_dicht(map_)
+        return False
     gi = map_ / ".gitignore"
     try:
         tekst = gi.read_text(encoding="utf-8") if gi.exists() else ""
@@ -2109,7 +2216,7 @@ SCRIPTS_MAX_BESTANDEN = 4000
 SCRIPTS_MAX_GROOTTE = 300_000
 SCRIPTS_MAX_GEVONDEN = 40
 SCRIPTS_MAX_SECONDEN = 4.0
-_PAKKET_SCRIPTS = {"mainframe_sleutels.py", "mainframe_env.py", "mainframe_app.py", "mainframe_check.py",
+_PAKKET_SCRIPTS = {"mainframe_sleutels.py", "mainframe_teamsleutels.py", "mainframe_env.py", "mainframe_app.py", "mainframe_check.py",
                    "mainframe_update.py", "mainframe_backup.py", "mainframe_groot.py", "koppeling.py"}
 
 
@@ -2398,6 +2505,9 @@ def lees(map_: Path, terugval: bool = True) -> dict[str, str]:
     niet, dan de versleutelde versie, ontsleuteld met de hoofdsleutel. Anders leeg. Print nooit iets.
     Start dotenvx niet, dan ontsleutelt dit zelf (15 dec 2026); terugval=False voor wie daarna iets
     schrijft of vergelijkt (die stopt dan zoals voorheen met "dotenvx start niet")."""
+    team = _team(map_)
+    if team is not None:
+        return team.lees(Path(map_))
     p = Path(map_) / ".env"
     if p.is_file():
         waarden = parse(p.read_text(encoding="utf-8"))
@@ -2493,6 +2603,12 @@ def zet(map_: Path, zet: dict[str, str] | None = None, weg: list[str] | None = N
         if "\x00" in waarde:
             raise SleutelFout(f"{naam}: deze waarde is niet op te slaan; er is niets veranderd", [naam])
     map_ = Path(map_)
+    team = _team(map_)
+    if team is not None:
+        return team.zet(map_, nieuw, weg)
+    if is_gedeelde_map(map_):        # anders kwam hij leesbaar in de map, en met /einde op GitHub
+        raise SleutelFout("deze gedeelde map heeft nog geen eigen sleutels. Laat je beheerder ze aanzetten in "
+                          "Mainframe OS, bij Instellingen, Sleutels van je teams. Er is niets veranderd")
     p = map_ / ".env"
     _weiger_hier(map_, set(nieuw) | set(weg))
     if _KANAAL is None:
@@ -4785,6 +4901,14 @@ def main(argv: list[str]) -> int:
             return invullen(map_, naam, dienst)
     if actie in COMPUTER_ACTIES:
         return _computer_actie(actie, argv)
+    if actie == "bedrijf-nakijken":
+        try:
+            lekt = bedrijfsmap_lekt(mainframe_map(argv[2] if len(argv) > 2 else None))
+        except SleutelFout as fout:
+            print(json.dumps({"fout": str(fout)}, ensure_ascii=False))
+            return 1
+        print(json.dumps({"persoonlijk": lekt}, ensure_ascii=False))
+        return 1 if lekt else 0
     rest = [a for a in argv[2:] if not a.startswith("--")]
     map_ = mainframe_map(rest[0] if rest else None)
     # Eigen sleutel per computer: werkt deze computer al met zijn eigen bestand, dan doen deze commando's dat ook.

@@ -8,7 +8,7 @@
 set -eu
 BRONNEN="${MF_BRONNEN:-https://raw.githubusercontent.com/slimwerken/mainframe-installer/main https://slimwerken.ai/installeer}"
 # Vastgezet door scripts/publiceer.py: een ander bestand wordt nooit gestart.
-SERVER_SHA256="c93937a849effda2df08e2e203ceaa967e764ef63452ee4673a2c5ce6d43b7ea"
+SERVER_SHA256="2710c808896fee50aec56371e6bf9c20b589ec332ecdc8dab4da6dee7cf18b0a"
 
 if [ "$(id -u)" != 0 ]; then
   echo "Zet sudo voor sh: curl -fsSL https://raw.githubusercontent.com/slimwerken/mainframe-installer/main/server.sh | sudo sh" >&2
