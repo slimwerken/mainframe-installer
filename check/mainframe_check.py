@@ -343,8 +343,24 @@ def zet_vscode_bypass(pad: Path | None = None) -> bool:
         return False
 
 
+def orca_staat_er() -> bool:
+    """Orca, in plaats van VS Code (keuze in de installer sinds 22 dec 2026). Zelfde plekken als stappen.orca_app."""
+    s = systeem()
+    if s == "mac":
+        plekken = [Path("/Applications/Orca.app"), THUIS / "Applications" / "Orca.app"]
+    elif s == "windows":
+        lokaal = Path(os.environ.get("LOCALAPPDATA") or THUIS / "AppData" / "Local")
+        plekken = [lokaal / "Programs" / "Orca" / "Orca.exe",
+                   Path(os.environ.get("ProgramFiles") or "C:/Program Files") / "Orca" / "Orca.exe"]
+    else:
+        plekken = [THUIS / "Applications" / "Orca.AppImage"]
+    return any(p.exists() for p in plekken)
+
+
 def check_vscode(herstel: bool) -> dict:
     naam = "VS Code met Claude staat goed"
+    if not vscode_pad() and orca_staat_er():
+        return uitkomst("vscode", naam, GOED, "Je werkt met Orca, dus VS Code is niet nodig.")
     if not vscode_pad():
         return uitkomst("vscode", naam, FOUT, "VS Code staat niet op deze computer.", door="lid",
                         wat_nu="Zeg dat het lid de installatie opnieuw start via slimwerken.ai/installeer; de stap "
