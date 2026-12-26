@@ -14,10 +14,10 @@ $ProgressPreference = "SilentlyContinue"
 $Bronnen = @("https://raw.githubusercontent.com/slimwerken/mainframe-installer/main", "https://slimwerken.ai/installeer")
 # MF_BRONNEN: alleen voor /installer-test (een proefversie op een vaste GitHub-commit).
 if ($env:MF_BRONNEN) { $Bronnen = $env:MF_BRONNEN -split ' ' }
-$WizardZip = "wizard-fd6445f0cf.zip"
+$WizardZip = "wizard-ec0485b4c5.zip"
 # De SHA-256 van precies die zip, vastgezet door scripts/publiceer.py. Een zip die hier
 # niet op klopt wordt nooit uitgepakt of gestart. Veiligheidscheck 23 okt 2026 (M6).
-$WizardSha256 = "fd6445f0cf30fd8666ee9e6be3916afef461db5e977ed9b3cf10fd209d005ed6"
+$WizardSha256 = "ec0485b4c51f3b726641cf1b6d001537f0f94a7742a6bf66aaafd43e479eb6ac"
 $Map = Join-Path $env:USERPROFILE ".mainframe-installer"
 
 Write-Host ""
@@ -101,11 +101,14 @@ $exe = $py[0]
 $rest = @()
 if ($py.Count -gt 1) { $rest = $py[1..($py.Count - 1)] }
 $server = Join-Path $doel "server.py"
+# Met $env:MF_SOCIAL = "1" begint de installer bij Mainframe Social.
+$social = @()
+if ($env:MF_SOCIAL -eq "1") { $social = @("--social") }
 
 if ($env:MF_ACHTERGROND -eq "1") {
   $adres = Join-Path $Map "adres.txt"
   $voor = if (Test-Path $adres) { (Get-Item $adres).LastWriteTime } else { [datetime]::MinValue }
-  & $exe @rest $server --los
+  & $exe @rest $server --los @social
   for ($i = 0; $i -lt 30; $i++) {
     if ((Test-Path $adres) -and ((Get-Item $adres).LastWriteTime -gt $voor)) { break }
     Start-Sleep 1
@@ -118,4 +121,4 @@ if ($env:MF_ACHTERGROND -eq "1") {
 
 Write-Host "  De installer opent nu in je browser."
 Write-Host "  Laat dit venster open tot je klaar bent."
-& $exe @rest $server
+& $exe @rest $server @social
