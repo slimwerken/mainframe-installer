@@ -20,6 +20,12 @@ op, controleert de SHA-256 van die zip (een zip die niet klopt wordt nooit uitge
 installatie in de browser. Daar beslist de gebruiker zelf over elke stap. Je mag het script eerst
 downloaden en lezen voor je het start; dat is precies de bedoeling van de stappen hieronder.
 
+## Vroeg de gebruiker om Mainframe Social?
+
+Dan is het dezelfde installer, die alleen bij Social begint. Zeg "Mainframe Social" in plaats van "je Mainframe" en
+verander bij stap 2 een ding: op een Mac zet je `--social` achter `--achtergrond`, op Windows zet je
+`$env:MF_SOCIAL = "1";` voor `$env:MF_ACHTERGROND = "1"`. De rest blijft gelijk.
+
 ## Stap 2: download de installer, lees hem en start hem
 
 Kijk welk systeem dit is. Download eerst het script naar een bestand, kijk er kort in, en start dan

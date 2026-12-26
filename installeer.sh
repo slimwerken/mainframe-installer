@@ -7,6 +7,8 @@
 # Met --achtergrond (zo start Claude hem) draait de installer los verder en is
 # dit script meteen klaar; de installatie zelf staat dan open in de browser.
 #
+# Met --social begint de installer bij Mainframe Social.
+#
 # Wat dit doet: zorgt dat er een Python is (op de Mac via Apple's eigen
 # ontwikkelgereedschap), haalt de installer op en opent hem in je browser.
 # Verder niets: alle echte stappen doe je in de wizard, met uitleg erbij.
@@ -14,17 +16,20 @@ set -eu
 
 # MF_BRONNEN: alleen voor /installer-test (een proefversie op een vaste GitHub-commit).
 BRONNEN="${MF_BRONNEN:-https://raw.githubusercontent.com/slimwerken/mainframe-installer/main https://slimwerken.ai/installeer}"
-WIZARD_ZIP="wizard-fd6445f0cf.zip"
+WIZARD_ZIP="wizard-ec0485b4c5.zip"
 # De SHA-256 van precies die zip, vastgezet door scripts/publiceer.py. Een zip die
 # hier niet op klopt (een andere bron die is overgenomen, of een kapotte download)
 # wordt nooit uitgepakt of gestart. Veiligheidscheck 23 okt 2026 (M6).
-WIZARD_SHA256="fd6445f0cf30fd8666ee9e6be3916afef461db5e977ed9b3cf10fd209d005ed6"
+WIZARD_SHA256="ec0485b4c51f3b726641cf1b6d001537f0f94a7742a6bf66aaafd43e479eb6ac"
 MAP="$HOME/.mainframe-installer"
 ACHTERGROND=0
+SOCIAL=""
 for arg in "$@"; do
   [ "$arg" = "--achtergrond" ] && ACHTERGROND=1
+  [ "$arg" = "--social" ] && SOCIAL="--social"
 done
 [ "${MF_ACHTERGROND:-0}" = "1" ] && ACHTERGROND=1
+[ "${MF_SOCIAL:-0}" = "1" ] && SOCIAL="--social"
 
 echo ""
 echo "  Mainframe"
@@ -93,7 +98,7 @@ mv "$MAP/wizard.nieuw" "$MAP/wizard"
 rm -f "$tijdelijk"
 
 if [ "$ACHTERGROND" = "1" ]; then
-  "$PY" "$MAP/wizard/server.py" --los
+  "$PY" "$MAP/wizard/server.py" --los $SOCIAL
   tot=0
   until [ -s "$MAP/adres.txt" ] && [ "$MAP/adres.txt" -nt "$MAP/wizard/server.py" ]; do
     sleep 1
@@ -108,4 +113,4 @@ fi
 
 echo "  De installer opent nu in je browser."
 echo "  Laat dit venster open tot je klaar bent."
-exec "$PY" "$MAP/wizard/server.py"
+exec "$PY" "$MAP/wizard/server.py" $SOCIAL
