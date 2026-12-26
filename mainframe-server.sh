@@ -20,6 +20,7 @@
 #                                    (leest {"code","email","repo"} als JSON van stdin)
 #        claude-code                 de code van de Claude-inlogpagina doorgeven (van stdin)
 #        codex-overslaan             Codex later inloggen
+#        hoofdsleutel                de hoofdsleutel van het lid, na een ja in de app (van stdin, nooit in een log)
 #        orca-koppelcode             de koppelcode van de Orca-server (alleen naar stdout, voor de app)
 #
 #   3. eigen (root, in een terminal): een server die je al hebt (Bart, 23 december 2026: "zo makkelijk mogelijk").
@@ -409,8 +410,8 @@ hoofd_root() {
     stap firewall "Firewall" doe_firewall
   fi
   stap tailscale "Tailscale" doe_tailscale
-  stap claude "Claude Code" doe_claude
-  stap codex "Codex" doe_codex
+  stap claude-programma "Claude Code" doe_claude
+  stap codex-programma "Codex" doe_codex
   stap zandbak "Zandbak voor Codex" doe_bwrap
   stap bun "Bun" doe_bun
   stap orca "Orca-server" doe_orca
@@ -589,6 +590,42 @@ print(json.dumps(uit, ensure_ascii=False))
 PY
 }
 
+# Staat de Hostinger-code in een sleutelbestand? De namen zijn leesbaar, de waarden niet. Een lege waarde telt niet.
+heeft_hostinger_code() {
+  [ -n "$(find "$1" \( -name .git -o -name node_modules \) -prune -o -type f \( -name '.env*' -o -name '*.versleuteld' \) \
+    -exec grep -lE "^[[:space:]]*(export[[:space:]]+)?HOSTINGER_API_(TOKEN|KEY)[[:space:]]*=[[:space:]]*[\"']?[^[:space:]\"'#]" {} + 2>/dev/null)" ]
+}
+
+opdracht_hoofdsleutel() {
+  # Zonder hoofdsleutel gaan de vergrendelde sleutels uit de back-up hier niet open en doet elke automatisering die
+  # een sleutel nodig heeft niets (gemeten op een echte server, 25 dec 2026). Het lid zegt eerst ja in de app.
+  # De sleutel gaat van stdin rechtstreeks naar het sleutelscript: nooit op een opdrachtregel en nooit in een log.
+  [ "$(id -un)" = "$GEBRUIKER" ] || { echo '{"ok":false,"fout":"alleen als mainframe"}'; return 1; }
+  # De hoofdsleutel opent alles. Staat de Hostinger-code tussen de sleutels, dan kon wie op de server komt je servers
+  # wissen of bijkopen. Dan gaat er niets open. Eerst bijwerken: misschien heeft het lid hem net weggehaald.
+  timeout 60 git -C "$THUIS/Mainframe" pull -q --ff-only </dev/null >/dev/null 2>&1 || true
+  if heeft_hostinger_code "$THUIS/Mainframe"; then
+    echo '{"ok":false,"reden":"hostinger"}'
+    return 0
+  fi
+  local uit
+  uit=$(cd "$THUIS/Mainframe" && head -c 200 | head -1 | timeout 120 python3 overig/scripts/mainframe_sleutels.py plak "$THUIS/Mainframe" 2>/dev/null | tail -1)
+  python3 - "$LID_STAAT/voortgang.jsonl" "$uit" <<'PY'
+import json, sys, time
+try:
+    d = json.loads(sys.argv[2])
+except ValueError:
+    d = {}
+if isinstance(d, dict) and d.get("ok"):
+    with open(sys.argv[1], "a", encoding="utf-8") as f:
+        f.write(json.dumps({"t": int(time.time()), "fase": "lid", "stap": "sleutels", "stand": "klaar",
+                            "tekst": "Je server kan bij je sleutels."}) + "\n")
+    print(json.dumps({"ok": True}))
+else:
+    print(json.dumps({"ok": False, "fout": str((d or {}).get("fout") or "")[:300]}))
+PY
+}
+
 opdracht_orca_koppelcode() {
   # Alleen de laatste koppelcode, alleen naar de app (stdout). Nooit in een log of de voortgang.
   python3 - "$THUIS/.local/state/orca-server/ready.log" <<'PY'
@@ -610,6 +647,84 @@ except OSError:
     pass
 print(json.dumps({"ok": bool(code), "code": code}))
 PY
+}
+
+opdracht_app_koppellink() {
+  # Een link om het Mainframe op deze server in de browser van het lid te openen. De app hier maakt de code (tien
+  # minuten geldig, een keer te gebruiken). Alleen naar stdout, voor de app; nooit in een log of de voortgang.
+  [ "$(id -un)" = "$GEBRUIKER" ] || { echo '{"ok":false,"fout":"alleen als mainframe"}'; return 1; }
+  python3 - "$THUIS/Mainframe" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+map_ = Path(sys.argv[1])
+sys.path.insert(0, str(map_ / "overig/scripts"))
+
+
+def tailscale(*a):
+    r = subprocess.run(["tailscale", *a], capture_output=True, text=True, timeout=15)
+    return json.loads(r.stdout or "{}")
+
+
+def adres_van_tailscale(poort):
+    """Zette "altijd aan" het adres nog niet klaar, dan weet Tailscale zelf waar de app openstaat."""
+    naam = str((tailscale("status", "--json").get("Self") or {}).get("DNSName") or "").rstrip(".")
+    web = (tailscale("serve", "status", "--json").get("Web") or {}).get(f"{naam}:443") or {}
+    doel = str(((web.get("Handlers") or {}).get("/") or {}).get("Proxy") or "")
+    return f"https://{naam}" if naam and doel.rstrip("/").endswith(f":{poort}") else None
+
+
+url, fout = "", ""
+try:
+    import mainframe_app as app
+    paden = app.Paden(map_, (map_ / ".mainframe/app").resolve())
+    info = app.draaiende_server(paden)
+    if not info:
+        fout = "de app draait niet"
+    else:
+        adres = app.tailscale_adres(paden) or adres_van_tailscale(int(info["poort"]))
+        code = app.vraag_koppelcode(f"http://127.0.0.1:{int(info['poort'])}") if adres else None
+        fout = "de app staat niet open in Tailscale" if not adres else "" if code else "de app gaf geen code"
+        url = f"{adres}/__telefoon/koppelen#code={code.replace('-', '')}" if code else ""
+except Exception as e:  # noqa: BLE001 - alleen de soort fout, nooit de inhoud
+    fout = type(e).__name__
+print(json.dumps({"ok": bool(url), "url": url, "fout": fout}))
+PY
+}
+
+opdracht_netwerk() {
+  # Je andere computers: een ronde koppelen, en zeggen bij welke vaste computer deze server op een ja wacht. De computer die
+  # hem inrichtte geeft dat ja door. Stdin: {} of {"toelaten": {"id", "hash"}} om die computer hier zelf toe te laten.
+  [ "$(id -un)" = "$GEBRUIKER" ] || { echo '{"ok":false,"fout":"alleen als mainframe"}'; return 1; }
+  python3 -c "$(cat <<'PY'
+import json, re, sys
+from pathlib import Path
+map_ = Path(sys.argv[1])
+sys.path.insert(0, str(map_ / "overig/scripts"))
+uit = {"ok": False, "zelf": "", "klaar": [], "wacht": [], "fout": ""}
+try:
+    wens = (json.loads(sys.stdin.read() or "{}").get("toelaten") or {})
+    import mainframe_netwerk as mn
+    st = mn.netstatus()
+    app = mn.eigen_app(st)[1]
+    if not app:
+        uit["fout"] = "de app staat nog niet open in Tailscale"
+    else:
+        if wens:
+            leden = json.loads((mn.config_map() / "netwerk-server.json").read_text()).get("leden") or []
+            if any(l.get("id") == wens.get("id") and l.get("hash") == wens.get("hash") and l.get("stand") == "wacht" for l in leden):
+                mn.zeg_lokaal(app, "toelaten", {"id": wens["id"], "hash": wens["hash"]})
+        mn.ronde("vast", lambda _: None)
+        uit.update(ok=True, zelf=str((st.get("Self") or {}).get("ID") or ""))
+        for n, s in mn.lees()["servers"].items():
+            if s.get("stand") == "toegelaten":
+                uit["klaar"].append(n)
+            elif s.get("stand") == "wacht" and s.get("geheim"):
+                uit["wacht"].append({"id": n, "naam": str(s.get("naam") or ""), "hash": mn.hash_van(s["geheim"])})
+except Exception as e:  # noqa: BLE001 - alleen de soort fout, nooit de inhoud
+    uit["fout"] = type(e).__name__
+print(json.dumps(uit))
+PY
+)" "$THUIS/Mainframe"
 }
 
 opdracht_invoer() {
@@ -740,6 +855,26 @@ TEKST
     fi
     sleep 2
   done
+  # Vergrendelde sleutels uit de back-up gaan hier pas open met de hoofdsleutel. Hij blijft onzichtbaar bij het typen.
+  if [ "$(opdracht_stand | jq -r '.stappen.sleutels.stand // empty')" = hoofdsleutel ]; then
+    printf '\n  Je sleutels staan vergrendeld. Je hoofdsleutel vind je op je andere computer in Mainframe:\n  Instellingen, Sleutels, Toon mijn hoofdsleutel.\n\n'
+    while :; do
+      read -r -s -p "  Plak je hoofdsleutel en druk op Enter (of alleen Enter voor later): " antwoord </dev/tty || break
+      printf '\n'
+      [ -n "$antwoord" ] || { echo "  Later kan ook: draai deze opdracht dan nog een keer."; break; }
+      antwoord=$(printf '%s\n' "$antwoord" | als_mf hoofdsleutel | jq -r 'if .ok then "ja" else (.reden // "nee") end' 2>/dev/null)
+      if [ "$antwoord" = ja ]; then
+        echo "  Je server kan nu bij je sleutels."
+        break
+      fi
+      if [ "$antwoord" = hostinger ]; then
+        printf '  Je Hostinger-code staat tussen je sleutels, en die mag nooit op een server. Er is niets geopend.\n  Verwijder de code bij Hostinger, haal hem uit je sleutels op je andere computer en draai deze opdracht opnieuw.\n'
+        break
+      fi
+      echo "  Deze hoofdsleutel past niet. Er is niets veranderd."
+    done
+    antwoord=""
+  fi
   printf '\n  Klaar. Je server heet %s.\n  Ga terug naar de installer op je computer en klik op Zoek opnieuw.\n\n' \
     "$(tailscale status --json | jq -r '.Self.DNSName' | cut -d. -f1)"
 }
@@ -753,7 +888,10 @@ case "${1:-}" in
   lid) opdracht_lid ;;
   claude-code) opdracht_invoer claude-code ;;
   codex-overslaan) opdracht_invoer codex-overslaan </dev/null ;;
+  hoofdsleutel) opdracht_hoofdsleutel ;;
   orca-koppelcode) opdracht_orca_koppelcode ;;
+  app-koppellink) opdracht_app_koppellink ;;
+  netwerk) opdracht_netwerk ;;
   *) echo "Onbekende opdracht." >&2; exit 2 ;;
 esac
 exit $?
@@ -887,37 +1025,66 @@ def installer() -> Path:
     raise RuntimeError("de installer kon niet worden gedownload")
 
 
+def backup_op_naam(ophalen, gh: str, repo: str) -> str:
+    """De url van precies deze back-up, of leeg als dit account er niet bij kan of er geen Mainframe in staat.
+    GitHub volgt zelf een nieuwe naam. Zonder internet is het een fout, niet het verkeerde account."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        return ""
+    r = subprocess.run([gh, "api", f"repos/{repo}", "--jq", ".full_name"], capture_output=True, text=True, timeout=30,
+                       env=ophalen.gh_omgeving())
+    if r.returncode != 0:
+        if "HTTP 404" in r.stderr or "HTTP 403" in r.stderr or "HTTP 401" in r.stderr:
+            return ""
+        raise RuntimeError("GitHub is nu niet te bereiken; probeer het zo opnieuw")
+    naam = r.stdout.strip()
+    return f"https://github.com/{naam}" if naam and ophalen.is_mainframe_repo(gh, naam) else ""
+
+
 def github(ophalen, stappen) -> str:
     """Inloggen bij GitHub met een code (zelfde route als de installer) en de back-up kiezen. Geeft de url."""
     proef = os.environ.get("MF_PROEF_REPO", "")
     if proef:
         return proef
     gh = ophalen.vind_gh() or ophalen.installeer_gh(log)
-    if not ophalen.ingelogd_als(gh):
+    gewenst = str(lees_invoer().get("repo") or "")
+
+    def inloggen(tekst: str) -> bool:
         for _ in range(3):
             inlog = ophalen.Inloggen(gh)
             try:
                 code = inlog.wacht_op_code()
                 if not code:
                     continue
-                meld("github", "wacht", "Log in bij GitHub met deze code.", code=code, link=ophalen.DEVICE_URL)
+                meld("github", "wacht", tekst, code=code, link=ophalen.DEVICE_URL)
                 einde = time.time() + 1800
                 while time.time() < einde and not inlog.klaar():
                     time.sleep(2)
-                if ophalen.ingelogd_als(gh):
-                    break
+                if inlog.klaar() and inlog.proces.returncode == 0 and ophalen.ingelogd_als(gh):
+                    return True
             finally:
                 inlog.stop()
-        if not ophalen.ingelogd_als(gh):
-            raise RuntimeError("inloggen bij GitHub lukte niet")
+        return False
+
+    if not ophalen.ingelogd_als(gh) and not inloggen("Log in bij GitHub met deze code."):
+        raise RuntimeError("inloggen bij GitHub lukte niet")
+    if gewenst:
+        # Rechtstreeks vragen: zo telt ook een back-up met een nieuwe naam of van een organisatie. Kan dit account er niet
+        # bij, dan een nieuwe inlogkaart. Zonder die kaart bleef het verkeerde account staan en hielp opnieuw proberen niet.
+        # Nooit stil een ander Mainframe op je server zetten (Bart, 25 december 2026).
+        for poging in range(3):
+            url = backup_op_naam(ophalen, gh, gewenst)
+            if url:
+                ophalen.zet_git_op_gh(gh)
+                return url
+            if poging == 2 or not inloggen(f"Dit GitHub-account kan niet bij je back-up {gewenst}. Log in met het account "
+                                           "waar je back-up staat."):
+                break
+        raise RuntimeError(f"de back-up {gewenst} van je eigen computer staat niet in dit GitHub-account; "
+                           "log in met het account waar je back-up staat")
     ophalen.zet_git_op_gh(gh)
     gevonden = ophalen.zoek_backups(gh, log)
     if not gevonden:
         raise RuntimeError("geen back-up van je Mainframe op GitHub gevonden; zet de back-up aan op je eigen computer")
-    gewenst = str(lees_invoer().get("repo") or "")
-    for g in gevonden:
-        if gewenst and g["repo"] == gewenst:
-            return g["url"]
     if len(gevonden) > 1:
         log(f"Meer dan een back-up; ik neem {gevonden[0]['repo']} (mijn-mainframe gaat voor).")
     return gevonden[0]["url"]
@@ -962,6 +1129,16 @@ def claude_inloggen() -> None:
     raise RuntimeError("Claude zegt drie keer dat je niet bent ingelogd. Start opnieuw vanuit de app.")
 
 
+def zonder_welkom(stappen) -> None:
+    """Op je eigen computer slaat de installer de eerste-keer-vragen van Claude over; hier loggen we zelf in. Zonder dit
+    staat de eerste sessie die je vanuit Orca op de server start stil op "kies een thema" (gemeten 25 dec 2026)."""
+    try:
+        stappen._onboarding_klaar()
+        stappen.vertrouw_map(MAP)
+    except Exception as fout:  # noqa: BLE001 - de server werkt ook zonder, dan zie je de vragen een keer
+        log(f"De welkomstvragen van Claude staan nog aan ({type(fout).__name__}).")
+
+
 def codex_inloggen() -> None:
     codex = str(THUIS / ".local/bin/codex")
     if subprocess.run([codex, "login", "status"], capture_output=True, timeout=30).returncode == 0:
@@ -996,6 +1173,19 @@ def app_antwoordt() -> bool:
             return a.status == 200
     except (OSError, ValueError):
         return False
+
+
+def zet_dienst_op_server() -> None:
+    """Op een server geen Orca-motor in de app (de Orca-server draait apart), nooit een browser, en altijd --lokaal: ziet
+    hij via Tailscale een ander Mainframe van je, dan verwees de dienst daarheen en draaide er hier niets (gemeten op een
+    echte server, 25 dec 2026)."""
+    d_in = THUIS / ".config/systemd/user/mainframe-app.service.d"
+    d_in.mkdir(parents=True, exist_ok=True)
+    script = MAP / "overig/scripts/mainframe_app.py"
+    (d_in / "server.conf").write_text("[Service]\nEnvironment=MAINFRAME_ZONDER_ORCA=1\n"
+                                     "Environment=MAINFRAME_NIET_OPENEN=1\n"
+                                     f'ExecStart=\nExecStart="{sys.executable}" "{script}" start --geen-browser --lokaal\n')
+    (THUIS / ".mainframe/app-elders.json").unlink(missing_ok=True)
 
 
 def app_als_dienst() -> None:
@@ -1080,24 +1270,34 @@ def hoofd() -> int:
             meld("sleutels", "wacht" if d.get("stand") != "actief" else "klaar",
                  "Zeg ja tegen deze server op een computer die je al hebt.", id=d.get("id", ""), code=d.get("code", ""))
         else:
-            meld("sleutels", "fout", "Een eigen sleutel maken lukte niet: " + str(d.get("fout") or "je Mainframe-map "
-                 "kent dit nog niet (werk je eigen computer eerst bij)"))
+            # Een eigen sleutel per computer staat nog uit. Dan heeft de server de hoofdsleutel nodig, maar alleen als
+            # er vergrendelde sleutels in de back-up zitten, en pas na een ja in de app.
+            r = subprocess.run([sys.executable, str(script), "status", str(MAP)], capture_output=True, text=True, timeout=120)
+            try:
+                st = json.loads(r.stdout[r.stdout.index("{"):r.stdout.rindex("}") + 1])
+            except ValueError:
+                st = {}
+            if st.get("hoofdsleutel") or (st and not st.get("heeft_versleuteld")):
+                meld("sleutels", "klaar", "Je sleutels zijn in orde.")
+            elif st.get("heeft_versleuteld"):
+                meld("sleutels", "hoofdsleutel", "Je sleutels staan vergrendeld. De server heeft je hoofdsleutel nodig.")
+            else:
+                meld("sleutels", "fout", "Je sleutels op de server lezen lukte niet: " + str(d.get("fout") or "je "
+                     "Mainframe-map kent dit nog niet (werk je eigen computer eerst bij)"))
 
         if not gedaan("app"):
             meld("app", "bezig", "De app installeren en als dienst starten (een paar minuten)")
             stappen.doe_app({"zonder_orca": True, "lokaal": True}, log)
-            # Op een server geen Orca-motor in de app (de Orca-server draait apart) en nooit een browser.
-            d_in = THUIS / ".config/systemd/user/mainframe-app.service.d"
-            d_in.mkdir(parents=True, exist_ok=True)
-            (d_in / "server.conf").write_text("[Service]\nEnvironment=MAINFRAME_ZONDER_ORCA=1\n"
-                                             "Environment=MAINFRAME_NIET_OPENEN=1\n")
+            zet_dienst_op_server()
             app_als_dienst()
             zet_gedaan("app")
         elif not app_antwoordt():
+            zet_dienst_op_server()
             app_als_dienst()
         meld("app", "klaar", "De app draait als dienst")
         openzetten(wizard)
 
+        zonder_welkom(stappen)
         if os.environ.get("MF_PROEF_ZONDER_INLOG"):
             meld("claude", "overgeslagen", "Proef: niet ingelogd")
             meld("codex", "overgeslagen", "Proef: niet ingelogd")
