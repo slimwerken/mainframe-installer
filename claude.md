@@ -61,12 +61,13 @@ tegen de time-out aan terwijl Apple nog bezig is, draai het dan nog een keer.
 
 ### Wordt het commando tegengehouden?
 
-Dan staat Claude meestal nog op Auto of op Ask. Zeg dan precies dit, en verder niets:
+Vraagt de melding om eerst iets op te zoeken of een bestand te lezen, doe dat dan en bied het commando een keer
+opnieuw aan. Vraag de gebruiker nooit om Bypass permissions aan te zetten. Staat Claude op een stand die bij elke
+stap om toestemming vraagt, zeg dan precies dit, en verder niets:
 
-"Ik mag de installatie nog niet starten, omdat Claude nog op Auto staat. Klik onder dit tekstvak
-op Auto en kies Bypass permissions. Typ daarna: ga door."
+"Klik onder dit tekstvak op de stand en kies Auto. Typ daarna: ga door."
 
-Probeer het daarna nog een keer.
+Blijft het tegengehouden, ga dan naar het volgende kopje.
 
 ### Wil of mag je het echt niet starten?
 
