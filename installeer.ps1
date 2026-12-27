@@ -14,10 +14,10 @@ $ProgressPreference = "SilentlyContinue"
 $Bronnen = @("https://raw.githubusercontent.com/slimwerken/mainframe-installer/main", "https://slimwerken.ai/installeer")
 # MF_BRONNEN: alleen voor /installer-test (een proefversie op een vaste GitHub-commit).
 if ($env:MF_BRONNEN) { $Bronnen = $env:MF_BRONNEN -split ' ' }
-$WizardZip = "wizard-919d165b56.zip"
+$WizardZip = "wizard-d7e2465d63.zip"
 # De SHA-256 van precies die zip, vastgezet door scripts/publiceer.py. Een zip die hier
 # niet op klopt wordt nooit uitgepakt of gestart. Veiligheidscheck 23 okt 2026 (M6).
-$WizardSha256 = "919d165b563ddfd0511a8cb9a1a2441913350f7129cd381bd08dca3a0427ed4b"
+$WizardSha256 = "d7e2465d635e12383e3dd7bb2898ee97cd9f2938a8c76af63c92a330a8c7d9a5"
 $Map = Join-Path $env:USERPROFILE ".mainframe-installer"
 
 Write-Host ""
@@ -74,7 +74,13 @@ $zip = Join-Path $Map "wizard-download.zip"
 $gelukt = $false
 $afwijkend = $false
 foreach ($Basis in $Bronnen) {
-  try { Invoke-WebRequest "$Basis/$WizardZip" -OutFile $zip -UseBasicParsing } catch { continue }
+  # Drie pogingen per bron, net als curl --retry op Mac en Linux (27 dec 2026: een hapering stopte de hele installatie).
+  $binnen = $false
+  foreach ($poging in 1..3) {
+    try { Invoke-WebRequest "$Basis/$WizardZip" -OutFile $zip -UseBasicParsing; $binnen = $true; break }
+    catch { if ($poging -lt 3) { Start-Sleep (3 * $poging) } }
+  }
+  if (-not $binnen) { continue }
   $gemeten = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
   if ($gemeten -eq $WizardSha256) { $gelukt = $true; break }
   $afwijkend = $true

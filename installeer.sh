@@ -16,11 +16,11 @@ set -eu
 
 # MF_BRONNEN: alleen voor /installer-test (een proefversie op een vaste GitHub-commit).
 BRONNEN="${MF_BRONNEN:-https://raw.githubusercontent.com/slimwerken/mainframe-installer/main https://slimwerken.ai/installeer}"
-WIZARD_ZIP="wizard-919d165b56.zip"
+WIZARD_ZIP="wizard-d7e2465d63.zip"
 # De SHA-256 van precies die zip, vastgezet door scripts/publiceer.py. Een zip die
 # hier niet op klopt (een andere bron die is overgenomen, of een kapotte download)
 # wordt nooit uitgepakt of gestart. Veiligheidscheck 23 okt 2026 (M6).
-WIZARD_SHA256="919d165b563ddfd0511a8cb9a1a2441913350f7129cd381bd08dca3a0427ed4b"
+WIZARD_SHA256="d7e2465d635e12383e3dd7bb2898ee97cd9f2938a8c76af63c92a330a8c7d9a5"
 MAP="$HOME/.mainframe-installer"
 ACHTERGROND=0
 SOCIAL=""
