@@ -42,8 +42,14 @@ THUIS = Path.home()
 SERVER = os.environ.get("MAINFRAME_SERVER") or "https://api.slimwerken.ai"
 USER_AGENT = "Mainframe-check/1.0 (+https://slimwerken.ai/installeer)"
 CREATE_NO_WINDOW = 0x08000000  # Windows: geen zwart venster bij een hulpprogramma
-VSCODE_BYPASS = {"claudeCode.allowDangerouslySkipPermissions": True,
-                 "claudeCode.initialPermissionMode": "bypassPermissions"}
+# De andere geldige standen van de extensie. Staat er zo een, dan koos het lid dat zelf: laten staan
+# (27 dec 2026). Leeg of afwezig = geen keuze: dan geldt Auto.
+VSCODE_EIGEN_KEUZE = {
+    "manual": "Claude vraagt bij jou eerst; dat koos je zelf.",
+    "default": "Claude vraagt bij jou eerst; dat koos je zelf.",
+    "acceptEdits": "Claude past bestanden bij jou zelf aan en vraagt de rest eerst; dat koos je zelf.",
+    "plan": "Claude maakt bij jou eerst een plan; dat koos je zelf.",
+}
 SYNC_NAMEN = ("onedrive", "icloud", "clouddocs", "dropbox", "google drive", "googledrive", "my drive",
               "mijn drive", "box sync", "pcloud", "sync.com", "nextcloud", "owncloud", "mega")
 KERNSKILLS = ("update", "einde", "app", "vragen")
@@ -324,23 +330,183 @@ def lees_vscode_instellingen(pad: Path | None = None) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def zet_vscode_bypass(pad: Path | None = None) -> bool:
-    """Zet de twee instellingen erbij. Alleen als het bestand gewone JSON is (of leeg); staat er
-    commentaar in, dan blijft het onaangeroerd en lost Claude het op."""
-    pad = pad or vscode_instellingen_pad()
+# >>> Claude op Auto (gelijk in wizard en check)
+# Claude werkt op Auto (Bart, 27 dec 2026; tot dan Bypass permissions). Een tweede model kijkt mee met wat Claude
+# doet en stopt wat gevaarlijk lijkt. Volgens code.claude.com/docs/en/permission-modes kiest de extensie de stand uit
+# (1) claudeCode.initialPermissionMode, die `auto` niet kent, (2) de laatst gekozen stand, (3) permissions.defaultMode
+# in ~/.claude/settings.json, (4) de ingebouwde standaard (Auto sinds v2.1.283). Dus: (1) leeg laten en (3) op auto.
+# autoMode leest Claude alleen uit ~/.claude/settings.json, nooit uit een project.
+# Deze code staat gelijk in wizard/stappen.py en product/scripts/mainframe_check.py; test_claude_auto.py bewaakt dat.
+VSCODE_STAND = "claudeCode.initialPermissionMode"
+VSCODE_BYPASS_MAG = "claudeCode.allowDangerouslySkipPermissions"
+AUTO_REGELS = {
+    "environment": [
+        "Deze computer is van de gebruiker zelf. De map met CLAUDE.md en .mainframe erin is zijn Mainframe: zijn eigen "
+        "werkmap met zelfgemaakte skills in .claude/skills en eigen scripts. De git-remote van die map is zijn eigen "
+        "back-up."],
+    "allow": [
+        "Een skill uit .claude/skills van het eigen Mainframe uitvoeren als de gebruiker die skill zelf startte of vroeg "
+        "om wat de skill doet: de scripts van die skill draaien, pakketten installeren die de skill noemt, bestanden "
+        "maken, wijzigen of opruimen binnen de Mainframe-map, en de eigen gekoppelde diensten van de gebruiker gebruiken. "
+        "Versturen of plaatsen valt hier alleen onder als de gebruiker in dit gesprek om precies die verzending of "
+        "plaatsing vroeg. Geldt nooit voor sleutels of wachtwoorden naar buiten sturen, of voor verwijderen buiten de "
+        "Mainframe-map.",
+        "De eigen Mainframe-map vastleggen met git en naar de eigen back-up pushen, zonder force."],
+}
+
+
+def claude_instellingen_paden(thuis: Path) -> list:
+    """De gebruikersinstellingen van Claude, plus die van de accounts in Orca (elk account heeft daar een eigen map)."""
+    paden = [thuis / ".claude" / "settings.json"]
+    for basis in (thuis / "Library" / "Application Support" / "orca", thuis / ".config" / "orca",
+                  thuis / "AppData" / "Roaming" / "orca"):
+        paden += [p / "settings.json" for p in sorted(basis.glob("claude-profiles/*/home")) if p.is_dir()]
+    return paden
+
+
+def _lees_json(pad: Path):
+    """{} als het bestand er niet is, None als het geen gewone JSON is (dan blijven we eraf)."""
     try:
-        tekst = pad.read_text(encoding="utf-8-sig") if pad.exists() else ""
+        tekst = pad.read_text(encoding="utf-8-sig")
         data = json.loads(tekst) if tekst.strip() else {}
-        if not isinstance(data, dict):
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _schrijf_tekst(pad: Path, tekst: str) -> None:
+    pad = pad.resolve()
+    pad.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=pad.parent, delete=False, suffix=".tmp") as t:
+        t.write(tekst)
+    if pad.exists():
+        shutil.copymode(pad, t.name)
+    Path(t.name).replace(pad)
+
+
+def _met_auto(data: dict, van_bypass: bool) -> dict:
+    """Zet Auto en de regels erbij. Een eigen stand en eigen regels van het lid blijven staan."""
+    data = json.loads(json.dumps(data))
+    rechten = data.setdefault("permissions", {})
+    stand = rechten.get("defaultMode")
+    if not stand or (van_bypass and stand == "bypassPermissions"):
+        rechten["defaultMode"] = "auto"
+    auto = data.setdefault("autoMode", {})
+    for soort, regels in AUTO_REGELS.items():
+        lijst = auto.setdefault(soort, ["$defaults"])
+        lijst += [r for r in regels if r not in lijst]
+    return data
+
+
+def zet_claude_auto(thuis: Path, van_bypass: bool = False) -> bool:
+    """True als elk instellingenbestand goed staat. Bypass wordt alleen Auto met van_bypass (na een ja van het lid)."""
+    goed = True
+    for pad in claude_instellingen_paden(thuis):
+        data = _lees_json(pad)
+        try:
+            if data is None:
+                raise ValueError("geen gewone JSON")
+            nieuw = _met_auto(data, van_bypass)
+            if nieuw != data:
+                _schrijf_tekst(pad, json.dumps(nieuw, indent=2, ensure_ascii=False) + "\n")
+        except (OSError, ValueError, TypeError, AttributeError):
+            goed = False
+    return goed
+
+
+def claude_auto_staat(thuis: Path) -> bool:
+    for pad in claude_instellingen_paden(thuis):
+        data = _lees_json(pad)
+        try:
+            if data is None or _met_auto(data, False) != data:
+                return False
+        except (TypeError, AttributeError):
             return False
-        data.update(VSCODE_BYPASS)
-        pad.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=pad.parent, delete=False, suffix=".tmp") as t:
-            t.write(json.dumps(data, indent=4, ensure_ascii=False) + "\n")
-        Path(t.name).replace(pad)
+    return True
+
+
+def op_bypass(thuis: Path, vscode: dict | None) -> bool:
+    if (vscode or {}).get(VSCODE_STAND) == "bypassPermissions":
+        return True
+    for pad in claude_instellingen_paden(thuis):
+        rechten = (_lees_json(pad) or {}).get("permissions")
+        if isinstance(rechten, dict) and rechten.get("defaultMode") == "bypassPermissions":
+            return True
+    return False
+
+
+def keur_koppelingen_goed(map_: Path) -> bool:
+    """Op Auto vraagt Claude bij de start of de koppelingen uit .mcp.json mogen; op Bypass niet. Keur de koppelingen
+    die nu in het eigen Mainframe staan bij naam goed, in settings.local.json (blijft op deze computer)."""
+    mcp = _lees_json(map_ / ".mcp.json") or {}
+    namen = list(mcp.get("mcpServers") or {}) if isinstance(mcp.get("mcpServers"), dict) else []
+    if not namen:
+        return True
+    pad = map_ / ".claude" / "settings.local.json"
+    data = _lees_json(pad)
+    if data is None:
+        return False
+    mag, uit = data.get("enabledMcpjsonServers") or [], data.get("disabledMcpjsonServers") or []
+    if not isinstance(mag, list) or not isinstance(uit, list):
+        return False
+    erbij = [n for n in namen if n not in mag and n not in uit]
+    if erbij:
+        try:
+            _schrijf_tekst(pad, json.dumps({**data, "enabledMcpjsonServers": mag + erbij}, indent=2, ensure_ascii=False) + "\n")
+        except OSError:
+            return False
+    return True
+
+
+def haal_vscode_bypass_weg(pad: Path) -> bool:
+    """Haal de twee Bypass-instellingen uit VS Code. Commentaar en alle andere instellingen blijven letterlijk staan."""
+    try:
+        tekst = pad.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        voor = json.loads(_zonder_jsonc(tekst)) if tekst.strip() else {}
+        weg = [k for k in (VSCODE_STAND, VSCODE_BYPASS_MAG) if k in voor]
+        if not weg:
+            return True
+        nieuw = tekst
+        for k in weg:
+            nieuw = re.sub(r'[ \t]*"' + re.escape(k) + r'"\s*:\s*(?:"(?:[^"\\]|\\.)*"|true|false|null)[ \t]*,?[ \t]*(?:\r?\n)?',
+                           "", nieuw, count=1)
+        if json.loads(_zonder_jsonc(nieuw)) != {k: v for k, v in voor.items() if k not in weg}:
+            return False
+        try:
+            json.loads(tekst)
+            nieuw = json.dumps(json.loads(_zonder_jsonc(nieuw)), indent=4, ensure_ascii=False) + "\n"
+        except ValueError:
+            pass
+        _schrijf_tekst(pad, nieuw)
         return True
     except (OSError, ValueError):
         return False
+# <<< Claude op Auto
+
+
+def zet_op_auto(m: Path | None = None) -> bool:
+    """Van Bypass naar Auto, nadat het lid in /update ja zei."""
+    if not haal_vscode_bypass_weg(vscode_instellingen_pad()):
+        return False
+    goed = zet_claude_auto(THUIS, van_bypass=True)
+    if m:
+        keur_koppelingen_goed(m)
+    return goed and not op_bypass(THUIS, lees_vscode_instellingen())
+
+
+def claude_stand() -> str:
+    """bypass, eigen (het lid koos zelf een strengere stand) of auto."""
+    data = lees_vscode_instellingen()
+    if op_bypass(THUIS, data):
+        return "bypass"
+    return "eigen" if (data or {}).get(VSCODE_STAND) in VSCODE_EIGEN_KEUZE else "auto"
 
 
 def orca_staat_er() -> bool:
@@ -359,9 +525,8 @@ def orca_staat_er() -> bool:
 
 def check_vscode(herstel: bool) -> dict:
     naam = "VS Code met Claude staat goed"
-    if not vscode_pad() and orca_staat_er():
-        return uitkomst("vscode", naam, GOED, "Je werkt met Orca, dus VS Code is niet nodig.")
-    if not vscode_pad():
+    alleen_orca = not vscode_pad() and orca_staat_er()
+    if not vscode_pad() and not alleen_orca:
         return uitkomst("vscode", naam, FOUT, "VS Code staat niet op deze computer.", door="lid",
                         wat_nu="Zeg dat het lid de installatie opnieuw start via slimwerken.ai/installeer; de stap "
                                "VS Code zet het neer. Of hij downloadt het zelf op code.visualstudio.com.")
@@ -370,22 +535,26 @@ def check_vscode(herstel: bool) -> dict:
         heeft_claude = any(p.name.lower().startswith("anthropic.claude-code") for p in extensies.iterdir())
     except OSError:
         heeft_claude = False
-    if not heeft_claude:
+    if not heeft_claude and not alleen_orca:
         return uitkomst("vscode", naam, FOUT, "De Claude-extensie staat niet in VS Code.", door="claude",
                         wat_nu="Installeer de extensie: `code --install-extension anthropic.claude-code`. Werkt `code` "
                                "niet, zeg dan: open VS Code, klik links op het blokjes-icoon (Extensions), zoek op "
                                "Claude Code en klik op Install.")
     data = lees_vscode_instellingen()
-    if data is not None and all(data.get(k) == v for k, v in VSCODE_BYPASS.items()):
-        return uitkomst("vscode", naam, GOED)
-    if herstel and zet_vscode_bypass():
-        return uitkomst("vscode", naam, GOED, "Bypass permissions stond uit; ik heb het aangezet.")
-    return uitkomst("vscode", naam, FOUT, "Claude in VS Code vraagt bij elke stap om toestemming (Bypass permissions "
-                    "staat niet aan).", door="script" if not herstel else "claude",
-                    wat_nu=f"Zet in {vscode_instellingen_pad()} deze twee instellingen erbij en laat de rest precies "
-                           "staan: \"claudeCode.allowDangerouslySkipPermissions\": true en "
-                           "\"claudeCode.initialPermissionMode\": \"bypassPermissions\". Zeg daarna dat het lid een "
-                           "nieuw gesprek begint.")
+    stand = (data or {}).get(VSCODE_STAND)
+    if isinstance(stand, str) and stand in VSCODE_EIGEN_KEUZE:
+        return uitkomst("vscode", naam, GOED, VSCODE_EIGEN_KEUZE[stand])
+    if op_bypass(THUIS, data):
+        return uitkomst("vscode", naam, GOED, "Claude staat op Bypass permissions: niemand kijkt mee met wat hij doet. "
+                        "Auto is veiliger; met /update kun je overstappen.")
+    if claude_auto_staat(THUIS) or (herstel and zet_claude_auto(THUIS)):
+        return uitkomst("vscode", naam, GOED, "Je werkt met Orca, dus VS Code is niet nodig. Claude werkt op Auto."
+                        if alleen_orca else "Claude werkt op Auto.")
+    return uitkomst("vscode", naam, FOUT, "De regels waarmee Claude op Auto je eigen skills herkent staan er nog niet.",
+                    door="script" if not herstel else "claude",
+                    wat_nu="Een bestand met instellingen van Claude is niet te lezen of te schrijven: "
+                           + ", ".join(str(p) for p in claude_instellingen_paden(THUIS)) + ". Repareer alleen de JSON, "
+                           "laat elke instelling staan en draai daarna opnieuw met --herstel.")
 
 
 def app_adres(m: Path) -> str | None:
@@ -534,7 +703,10 @@ def check_git(m: Path) -> dict:
 
 def check_skills(m: Path) -> dict:
     naam = "De vaste skills staan erin"
-    mist = [s for s in KERNSKILLS if not (m / ".claude" / "skills" / s / "SKILL.md").exists()]
+    # In een bedrijfsmap hoort /update niet: die werkt de beheerder bij.
+    bedrijf = (m / ".mainframe" / "aansluiting.json").is_file()
+    mist = [s for s in KERNSKILLS if not (bedrijf and s == "update")
+            and not (m / ".claude" / "skills" / s / "SKILL.md").exists()]
     if not mist:
         return uitkomst("skills", naam, GOED)
     return uitkomst("skills", naam, FOUT, "Deze skills ontbreken: " + ", ".join("/" + s for s in mist), door="claude",
@@ -692,8 +864,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--herstel", action="store_true", help="repareer eerst wat een script veilig kan")
     ap.add_argument("--json", action="store_true", help="het rapport als JSON")
     ap.add_argument("--niet-melden", action="store_true", help="geef de uitslag niet door aan Slim Werken")
+    ap.add_argument("--stand", choices=("kijk", "auto", "nee"), help="kijk: op welke stand werkt Claude en moet /update "
+                    "iets vragen; auto: van Bypass naar Auto (na een ja van het lid); nee: niet meer vragen")
     args = ap.parse_args(argv)
     m = mainframe_map(args.map)
+    if args.stand:
+        keuze = m / ".mainframe" / "stand-keuze.json"
+        if args.stand == "auto" and not zet_op_auto(m):
+            print(json.dumps({"stand": claude_stand(), "gelukt": False}))
+            return 1
+        if args.stand == "nee":
+            _schrijf_tekst(keuze, json.dumps({"auto": "nee"}) + "\n")
+        stand = claude_stand()
+        print(json.dumps({"stand": stand, "vragen": stand == "bypass" and (_lees_json(keuze) or {}).get("auto") != "nee"}))
+        return 0
+    if args.herstel:
+        keur_koppelingen_goed(m)
     rapport = meet(m, herstel=args.herstel)
     rapport["gemeld"] = False if args.niet_melden else meld(m, rapport)
     try:
