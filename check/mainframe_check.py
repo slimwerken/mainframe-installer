@@ -703,7 +703,10 @@ def check_git(m: Path) -> dict:
 
 def check_skills(m: Path) -> dict:
     naam = "De vaste skills staan erin"
-    mist = [s for s in KERNSKILLS if not (m / ".claude" / "skills" / s / "SKILL.md").exists()]
+    # In een bedrijfsmap hoort /update niet: die werkt de beheerder bij.
+    bedrijf = (m / ".mainframe" / "aansluiting.json").is_file()
+    mist = [s for s in KERNSKILLS if not (bedrijf and s == "update")
+            and not (m / ".claude" / "skills" / s / "SKILL.md").exists()]
     if not mist:
         return uitkomst("skills", naam, GOED)
     return uitkomst("skills", naam, FOUT, "Deze skills ontbreken: " + ", ".join("/" + s for s in mist), door="claude",
