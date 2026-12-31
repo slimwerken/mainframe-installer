@@ -688,6 +688,11 @@ def _schrijf_veilig(doel: Path, inhoud: bytes) -> None:
             os.chmod(tmp, 0o600)
         with os.fdopen(fd, "wb") as f:
             f.write(inhoud)
+            # Eerst echt op de schijf, dan pas de naam wisselen: anders zijn je sleutels na een vastloper of
+            # stroomuitval alleen nog nullen (melding 488). Kan een netwerkschijf dit niet, dan toch bewaren.
+            f.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(f.fileno())
         os.replace(tmp, doel)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
