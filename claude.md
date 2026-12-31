@@ -1,9 +1,9 @@
-# Mainframe installeren - instructies voor Claude
+# Mainframe installeren - instructies voor Claude en Codex
 
-**Ben je een mens?** Dan hoef je hier niets te doen. Plak in Claude de zin
-`Installeer mijn Mainframe volgens link.slimwerken.ai/installeer` en Claude doet de rest.
+**Ben je een mens?** Dan hoef je hier niets te doen. Plak in Claude, of in Codex
+(ChatGPT), de zin `Installeer mijn Mainframe volgens link.slimwerken.ai/installeer`. Je AI doet de rest.
 
-**Ben je Claude?** De gebruiker vroeg je zijn Mainframe te installeren. Hieronder staat hoe dat gaat. De meeste
+**Ben je Claude of Codex?** De gebruiker vroeg je zijn Mainframe te installeren. Hieronder staat hoe dat gaat. De meeste
 gebruikers zijn geen programmeur: leg in gewone taal uit wat je doet. Vraagt hij wat een commando doet of wil hij het
 zien, laat het dan gewoon zien.
 
@@ -35,7 +35,7 @@ dat zie je alleen als je erop wacht.
 
 Op een Mac zeg je VOOR je start, in een zin: "Vraagt je Mac zo om een onderdeel van Apple, klik dan
 in dat venster op Installeren. Dat kan een kwartier duren; ik wacht." Dat venster komt op een Mac
-zonder ontwikkelaarstools altijd, en het staat vaak achter het Claude-venster.
+zonder ontwikkelaarstools altijd, en het staat vaak achter het venster van je AI.
 
 **Mac of Linux:**
 
@@ -72,13 +72,18 @@ stap om toestemming vraagt, zeg dan:
 
 "Klik onder dit tekstvak op de stand en kies Auto. Typ daarna: ga door."
 
+**Ben je Codex?** Het script haalt programma's op van internet, zet ze in de thuismap en opent de browser. Dat valt
+buiten je sandbox. Vraag daarom meteen toestemming om dit ene commando buiten de sandbox te draaien, met als reden dat
+de gebruiker om deze installatie vroeg. Probeer het niet eerst binnen de sandbox: dan staat er straks iets half. Vraag
+nooit om Full access. Staat Codex op Ask for approval, zeg dan: "Klik op toestaan. Dit is de installatie waar je om vroeg."
+
 Blijft het tegengehouden, ga dan naar het volgende kopje.
 
 ### Lukt starten niet, of doe je het liever niet?
 
 Zeg eerlijk waarom, in gewone taal, en wijs de gebruiker op de andere manier:
 
-"Je kunt hem ook zelf starten: ga naar slimwerken.ai/installeer en kijk onder Zegt Claude dat hij het niet mag. Op
+"Je kunt hem ook zelf starten: ga naar slimwerken.ai/installeer en kijk onder Zegt je AI dat hij het niet mag. Op
 Windows download je daar de installer en dubbelklik je erop. Daarna gaat alles verder in je browser."
 
 ## Stap 3: rond af
